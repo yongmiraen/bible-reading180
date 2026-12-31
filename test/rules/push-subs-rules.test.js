@@ -111,12 +111,13 @@ test('pushSubs: 본인 문서 mode·groupId 다시 쓰기 허용, lastSent는 �
   assert.strictEqual(after.mode, 'group');
   assert.strictEqual(after.lastSent, '2026-12-31#am');
 });
-test('pushSubs: 계정 전환 — 다른 계정 소유 문서를 덮어쓸 수 있고 lastSent는 남는다', async () => {
+test('pushSubs: 다른 계정 소유 문서는 가져올 수 없다 (전체를 다시 써도, uid만 바꿔도)', async () => {
   await seed({ uid: OTHER, lastSent: '2026-12-31#am' });
-  await assertSucceeds(setDoc(subRef(google(ME)), subData(ME), { merge: true }));
-  const after = await readRaw();
-  assert.strictEqual(after.uid, ME);
-  assert.strictEqual(after.lastSent, '2026-12-31#am');
+  await assertFails(setDoc(subRef(google(ME)), subData(ME), { merge: true }));
+  // 주소를 몰라도 문서 ID만 알면 되는 부분 갱신 — 병합된 결과가 형식에 맞더라도 거부
+  await assertFails(updateDoc(subRef(google(ME)), { uid: ME, updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(subRef(google(ME)), { mode: 'group', groupId: 'TEST01', updatedAt: serverTimestamp() }));
+  assert.strictEqual((await readRaw()).uid, OTHER);
 });
 test('pushSubs: 익명 계정은 덮어쓸 수 없다', async () => {
   await seed({ uid: OTHER });

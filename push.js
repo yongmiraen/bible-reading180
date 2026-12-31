@@ -71,38 +71,86 @@
     return sub;
   }
 
+  // 맞추기(sync)·지우기(forget)·끄기(disable)는 한 줄로 세워 차례대로 처리한다.
+  // 섞여 돌면: 저장이 끝나기 전에 지우기가 지나가 구독이 남거나, 예전 모드로 저장한 것이 마지막에 남는다.
+  let _chain = Promise.resolve(), _queued = 0;
+  function enqueue(fn) {
+    _queued++;
+    const p = _chain.then(fn, fn).finally(() => { _queued--; });
+    _chain = p.catch(() => {});
+    return p;
+  }
+  // 인터넷이 끊겨 있으면 Firestore 쓰기는 끝나지 않고 기다린다 → 정해진 시간만 기다리고 넘어간다
+  function within(promise, ms) {
+    return Promise.race([
+      Promise.resolve(promise).then(() => true, () => false),
+      new Promise(r => setTimeout(() => r(false), ms)),
+    ]);
+  }
+  async function dropBrowserSub() {
+    try {
+      if (!supported()) return;
+      const reg = await navigator.serviceWorker.getRegistration();
+      const sub = reg && await reg.pushManager.getSubscription();
+      if (sub) await sub.unsubscribe();
+    } catch (e) {}
+  }
+
+  async function saveSub(ctx, groupId, retry) {
+    const sub = await subscription();
+    const json = sub.toJSON();
+    if (!json.endpoint || !json.keys || !json.keys.p256dh || !json.keys.auth) throw new Error('bad-subscription');
+    const subId = await subIdOf(json.endpoint);
+    const s = local().saved;
+    const fresh = s && s.subId === subId && s.uid === ctx.uid && s.mode === ctx.mode && (s.groupId || null) === groupId
+      && Date.now() - (s.at || 0) < RESAVE_MS;
+    if (fresh) return;
+    try {
+      await Groups.savePushSub(subId, { mode: ctx.mode, groupId, endpoint: json.endpoint, keys: { p256dh: json.keys.p256dh, auth: json.keys.auth } });
+    } catch (e) {
+      // 이 기기의 구독 문서가 다른 계정 것으로 남아 있는 경우(전 계정이 로그아웃할 때 지우지 못함):
+      // 남의 문서는 고칠 수 없으므로 구독을 새로 받아 새 문서로 저장한다. 예전 주소는 죽어서 보내는 쪽이 정리한다.
+      if (retry && e && e.code === 'permission-denied') {
+        try { await sub.unsubscribe(); } catch (err) {}
+        return saveSub(ctx, groupId, false);
+      }
+      throw e;
+    }
+    setLocal({ saved: { subId, uid: ctx.uid, mode: ctx.mode, groupId, at: Date.now() } });
+  }
+
   // 구독 문서를 지금 상태(계정·모드·조)에 맞춘다. 바뀐 것이 없으면 아무것도 하지 않는다.
   // ctx: { uid, mode: 'solo'|'group', groupId: string|null }
-  let _syncing = null, _lastKey = null, _failAt = 0;
+  let _lastKey = null, _pendingKey = null, _pendingP = null, _failAt = 0, _failed = false;
   function sync(ctx) {
     if (!ctx || !ctx.uid || !ctx.mode || status() !== 'on' || !window.Groups || !Groups.savePushSub) return Promise.resolve(false);
     const groupId = ctx.mode === 'group' ? (ctx.groupId || null) : null;
     const key = [ctx.uid, ctx.mode, groupId || ''].join('|');
-    if (key === _lastKey) return Promise.resolve(false); // 이번 실행에서 이미 맞춤
-    if (Date.now() - _failAt < 60000) return Promise.resolve(false); // 방금 실패했으면 1분 쉬었다가
-    if (_syncing) return _syncing.then(() => sync(ctx));
-    _syncing = (async () => {
+    if (_pendingKey) {
+      if (key === _pendingKey) return _pendingP; // 같은 요청이 이미 줄에 있다
+      // 다른 요청이 진행 중이면 "이미 맞춤"으로 넘기지 않고 그 뒤에 줄을 세운다 (마지막 요청이 마지막에 저장되게)
+    } else {
+      if (key === _lastKey) return Promise.resolve(false); // 이번 실행에서 이미 맞춤
+      if (Date.now() - _failAt < 60000) return Promise.resolve(false); // 방금 실패했으면 1분 쉬었다가
+    }
+    _pendingKey = key;
+    const p = _pendingP = enqueue(async () => {
       try {
-        const sub = await subscription();
-        const json = sub.toJSON();
-        if (!json.endpoint || !json.keys || !json.keys.p256dh || !json.keys.auth) return false;
-        const subId = await subIdOf(json.endpoint);
-        const s = local().saved;
-        const fresh = s && s.subId === subId && s.uid === ctx.uid && s.mode === ctx.mode && (s.groupId || null) === groupId
-          && Date.now() - (s.at || 0) < RESAVE_MS;
-        if (!fresh) {
-          await Groups.savePushSub(subId, { mode: ctx.mode, groupId, endpoint: json.endpoint, keys: { p256dh: json.keys.p256dh, auth: json.keys.auth } });
-          setLocal({ saved: { subId, uid: ctx.uid, mode: ctx.mode, groupId, at: Date.now() } });
-        }
+        if (status() !== 'on') return false; // 기다리는 사이에 꺼짐
+        await saveSub(ctx, groupId, true);
         _lastKey = key;
+        _failed = false;
         return true;
       } catch (e) {
         console.warn('push sync failed:', (e && (e.code || e.name)) || e);
         _failAt = Date.now();
+        _failed = true;
         return false;
-      } finally { _syncing = null; }
-    })();
-    return _syncing;
+      } finally {
+        if (_pendingP === p) { _pendingKey = null; _pendingP = null; }
+      }
+    });
+    return p;
   }
 
   // 알림 켜기 — 반드시 사용자가 누른 버튼의 처리 안에서 부른다(허용 창은 그때만 뜬다)
@@ -120,25 +168,33 @@
     return ok ? 'on' : 'error';
   }
 
-  // 이 기기의 구독 문서를 지운다(로그아웃·초기화·조 나가기 전). 브라우저 구독은 남겨 둔다 → 다시 설정하면 sync가 새로 저장.
-  async function forget() {
-    const s = local().saved;
+  // 이 기기의 구독 문서를 지운다(로그아웃·초기화·조 나가기 전). 진행 중인 저장이 있으면 그 뒤에 지운다.
+  // 서버에서 지우지 못했으면(인터넷 끊김 등) 브라우저 구독을 끊어 그 주소로는 더 오지 않게 한다.
+  function forget() {
     _lastKey = null;
-    if (!s || !s.subId) return;
-    setLocal({ saved: null });
-    try { if (window.Groups && Groups.deletePushSub) await Groups.deletePushSub(s.subId); } catch (e) {}
+    if (!_queued && !(local().saved && local().saved.subId)) return Promise.resolve();
+    return enqueue(async () => {
+      const s = local().saved;
+      _lastKey = null;
+      if (!s || !s.subId) return;
+      setLocal({ saved: null });
+      const gone = window.Groups && Groups.deletePushSub ? await within(Groups.deletePushSub(s.subId), 4000) : false;
+      if (!gone) await within(dropBrowserSub(), 3000);
+    });
   }
 
-  // 알림 끄기 (설정)
-  async function disable() {
+  // 알림 끄기 (설정). 인터넷이 끊겨 있어도 이 기기에서는 바로 꺼진다.
+  function disable() {
     setLocal({ off: true });
-    await forget();
-    try {
-      if (!supported()) return;
-      const reg = await navigator.serviceWorker.getRegistration();
-      const sub = reg && await reg.pushManager.getSubscription();
-      if (sub) await sub.unsubscribe();
-    } catch (e) {}
+    _lastKey = null;
+    return enqueue(async () => {
+      const s = local().saved;
+      setLocal({ saved: null });
+      await Promise.all([
+        within(dropBrowserSub(), 3000),
+        s && s.subId && window.Groups && Groups.deletePushSub ? within(Groups.deletePushSub(s.subId), 4000) : null,
+      ]);
+    });
   }
 
   // 서버를 거치지 않고 그 자리에서 알림 1개 — 허용과 표시가 되는지 확인용
@@ -153,6 +209,8 @@
 
   window.Push = {
     status, sync, enable, disable, forget, test, local, isIOS,
+    // 허용은 됐지만 구독을 서버에 저장하지 못한 상태 (예약 알림이 오지 않는다)
+    failed() { return _failed && status() === 'on'; },
     dismiss(which) { setLocal(which === 'ios' ? { iosDismissed: true } : { dismissed: true }); },
   };
 })();

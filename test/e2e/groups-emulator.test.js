@@ -200,6 +200,28 @@ test('setReadDay: 두 기기가 서로 다른 날을 체크해도 둘 다 남고
   assert.deepStrictEqual((await member(d, code)).readDays, { 1: true, 3: true });
 });
 
+test('setSoloReadDay: 혼자 모드의 그 날만 바꾼다 — 통째로 덮어쓰지 않아 다른 날·다른 필드가 남는다', async () => {
+  const d = await device();
+  await run(d, uid => Groups.saveProfile(uid, {
+    activeMode: 'group',
+    solo: { plan: '365', startDate: '2026-11-01', groupName: '혼자', readDays: { 1: true, 2: true } },
+    memos: { '창1:1': '메모' },
+  }), d.uid);
+  // 두 기기가 각자 다른 날을 체크 + 하나는 취소
+  const oks = await run(d, uid => Promise.all([Groups.setSoloReadDay(uid, 3, true), Groups.setSoloReadDay(uid, 4, true), Groups.setSoloReadDay(uid, 1, false)]), d.uid);
+  assert.deepStrictEqual(oks, [true, true, true]);
+  const p = await profile(d);
+  assert.deepStrictEqual(p.solo, { plan: '365', startDate: '2026-11-01', groupName: '혼자', readDays: { 2: true, 3: true, 4: true } });
+  assert.deepStrictEqual(p.memos, { '창1:1': '메모' });
+  assert.strictEqual(p.activeMode, 'solo');
+});
+
+test('setSoloReadDay: 프로필 문서가 없으면 false (부르는 쪽이 통째 저장으로 대신한다)', async () => {
+  const d = await device();
+  assert.strictEqual(await run(d, uid => Groups.setSoloReadDay(uid, 1, true), d.uid), false);
+  assert.strictEqual(await profile(d), null);
+});
+
 test('setMemoStart: 조장 설정 가능, 조원은 거부', async () => {
   const owner = await device();
   const code = await newGroup(owner);

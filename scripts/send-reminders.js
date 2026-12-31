@@ -88,8 +88,9 @@ function inSlotWindow(slot, now) {
   return slot === 'am' ? (h >= 4 && h < 12) : h >= 12;
 }
 
+// 푸시 유효 시간: 한국 시간 자정 1분 전까지. 자정이 코앞이면 0 이하 → 보내지 않는다(다음 날 도착하면 Day가 어긋난다).
 function ttlSeconds(now) {
-  return Math.max(60, Math.min(MAX_TTL_SECONDS, ReminderLogic.secondsToKstMidnight(now) - 60));
+  return Math.min(MAX_TTL_SECONDS, ReminderLogic.secondsToKstMidnight(now) - 60);
 }
 
 // ── 핵심 ── (네트워크·환경 변수와 무관: 의존성은 모두 주입받는다)
@@ -109,8 +110,11 @@ async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforc
   const counts = {
     subs: 0, targets: 0, sent: 0,
     skippedNothingDue: 0, skippedAlreadySent: 0, skippedInvalid: 0, skippedOverLimit: 0,
-    cleaned: 0, failed: 0, markFailed: 0,
+    skippedTooLate: 0, cleaned: 0, failed: 0, markFailed: 0,
   };
+  const warnings = [];
+  const startedAt = Date.now(); // 보내는 데 걸린 시간만큼 now를 앞으로 민다(자정 직전 판단용)
+  const clock = () => new Date(now.getTime() + (Date.now() - startedAt));
   const failedByStatus = {};
 
   log(`[알림] ${today} ${slot === 'am' ? '아침' : '저녁'}(${slot})${dryRun ? ' · 연습 실행(보내지 않음)' : ''}`);
@@ -131,7 +135,6 @@ async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforc
     return cache.get(p);
   };
 
-  const ttl = ttlSeconds(now);
   const handle = async d => {
     const sub = d.data() || {};
     if (!isValidSub(sub)) { counts.skippedInvalid++; return; }
@@ -152,6 +155,8 @@ async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforc
 
     counts.targets++;
     if (dryRun) return;
+    const ttl = ttlSeconds(clock());
+    if (ttl < 60) { counts.skippedTooLate++; return; }
 
     const ref = db.doc(`pushSubs/${d.id}`);
     const payload = JSON.stringify({
@@ -159,6 +164,7 @@ async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforc
       body: msg.body,
       url: msg.target === 'memorize' ? './?from=push&go=memorize' : './?from=push',
       tag: 'reminder',
+      id: stamp, // 같은 시간대에 한 번 더 가면(보냄 표시를 못 쓴 경우 등) 기기가 조용히 바꿔 끼운다
     });
     try {
       await sendPush({ endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } },
@@ -175,7 +181,10 @@ async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforc
     }
     counts.sent++;
     // update는 문서가 그사이 지워졌으면(알림 끔) 실패한다 — 지워진 문서를 되살리지 않는다
-    try { await ref.update({ lastSent: stamp }); } catch (_) { counts.markFailed++; }
+    try { await ref.update({ lastSent: stamp }); } catch (err) {
+      const code = err && err.code;
+      if (code !== 5 && code !== 'not-found') counts.markFailed++; // 5 = 문서 없음: 그사이 알림을 끈 것이라 정상
+    }
   };
 
   // 몇 건씩 동시에 처리한다. Firestore 읽기 오류가 나면 새 구독을 더 잡지 않고, 진행 중인 것이 끝난 뒤 오류를 던진다.
@@ -198,10 +207,17 @@ async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforc
     // 상태 코드와 건수만 (0 = 응답을 받지 못함: 시간 초과·연결 오류·암호화 오류)
     log('실패 상태 코드: ' + Object.keys(failedByStatus).map(s => `${s}×${failedByStatus[s]}`).join(', '));
   }
-  if (counts.markFailed) log(`보냈지만 보냄 표시를 못 쓴 구독 ${counts.markFailed}건 (예비 실행에서 한 번 더 갈 수 있음)`);
+  if (counts.skippedTooLate) log(`자정이 가까워 보내지 않은 구독 ${counts.skippedTooLate}건`);
+  if (counts.markFailed) warnings.push(`보냈지만 보냄 표시를 못 쓴 구독 ${counts.markFailed}건 (예비 실행에서 한 번 더 갈 수 있음)`);
+  // 대상은 있었는데 한 건도 못 보냄: 전부 "없는 구독"(정리됨)이었던 경우. 한두 건이면 앱을 지운 기기일 수 있고,
+  // 여러 건이 한꺼번에 그러면 서명 키가 바뀌었는지 확인해야 한다.
+  if (!dryRun && counts.targets > 0 && counts.sent === 0 && counts.failed === 0 && counts.cleaned > 0) {
+    warnings.push(`보낼 대상 ${counts.targets}건이 모두 없는 구독이라 한 건도 보내지 못했습니다 (구독 문서 ${counts.cleaned}건 정리)`);
+  }
+  for (const w of warnings) log('주의: ' + w);
   if (counts.skippedOverLimit) log(`구독이 상한(${limit})을 넘어 일부는 처리하지 않았습니다. 상한을 올려야 합니다.`);
 
-  return { ok: !(counts.failed > 0 && counts.sent === 0), counts };
+  return { ok: !(counts.failed > 0 && counts.sent === 0), counts, warnings };
 }
 
 // ── 실행 환경 연결 (CLI) ──
@@ -291,6 +307,8 @@ async function main(argv, env, log) {
       if (err instanceof SafeError) throw err;
       throw new SafeError(`Firestore를 읽지 못했습니다 (오류 코드: ${safeErrorCode(err)})`);
     }
+    // GitHub 실행 기록 맨 위에 노란 표시로 보이게 한다 (건수만 담긴 문장)
+    if (env.GITHUB_ACTIONS) for (const w of result.warnings || []) log('::warning::' + w);
     if (!result.ok) throw new SafeError('보낼 대상이 있었지만 모두 실패했습니다');
     return 0;
   } catch (err) {

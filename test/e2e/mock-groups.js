@@ -97,11 +97,22 @@
       const slow = localStorage.getItem('__mockSlowProfile') === '1' && n > 1;
       let live = !slow;
       const x = on('u:' + u, (...a) => { if (live) cb(...a); });
-      setTimeout(() => { live = true; cb(userDoc(u), META); }, slow ? 2500 : 0);
+      // __mockProfileDelay(ms): 프로필이 늦게 오는 망 흉내 (모든 구독에 적용)
+      const delay = +localStorage.getItem('__mockProfileDelay') || 0;
+      if (delay) live = false;
+      setTimeout(() => { live = true; cb(userDoc(u), META); }, delay || (slow ? 2500 : 0));
       return x;
     },
     // 실제 groups.js 의미론: set(mergeFields) → 보낸 최상위 필드만 통째로 교체
     async saveProfile(u, patch) { const p = clone(patch); delete p.previousUids; db.users[u] = Object.assign(db.users[u] || {}, p); count('saveProfile', patch); persist(); emitUser(u); return true; },
+    async setSoloReadDay(u, day, read) {
+      const p = db.users[u];
+      if (!p || !p.solo) return false;
+      p.solo.readDays = p.solo.readDays || {};
+      if (read) p.solo.readDays[day] = true; else delete p.solo.readDays[day];
+      p.activeMode = 'solo';
+      count('saveProfile', { soloReadDay: day, read }); persist(); emitUser(u); return true; // 쓰기 횟수는 saveProfile과 같은 이름으로 센다
+    },
     async setProfileMapKeys(u, field, entries) {
       if (!db.users[u]) return false;
       const m = db.users[u][field] = db.users[u][field] || {};

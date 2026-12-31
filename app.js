@@ -51,13 +51,17 @@ function loadBook(v, book, urgent) {
   if (isBookLoaded(v, book)) return Promise.resolve();
   if (_bookLoads[id]) return _bookLoads[id];
   const src = bookFile(v, book);
-  if (!src) return Promise.reject(new Error('알 수 없는 책: ' + book));
+  // 책 목록(bible/meta.js)을 못 받았거나 일정에 모르는 책이 있는 경우. 실패로 표시해 두지 않으면
+  // 다시 그리기 → 다시 받기 → 실패가 끝없이 반복된다.
+  if (!src) { _bookFailed[id] = true; return Promise.reject(new Error('알 수 없는 책: ' + book)); }
   delete _bookFailed[id];
   _bookLoads[id] = new Promise((resolve, reject) => {
     // index.html의 시작 스크립트가 이미 받기 시작한 파일이면 그 태그를 이어서 쓴다(두 번 받지 않게)
     const boot = window.__bookBoot && window.__bookBoot[src];
     if (boot) delete window.__bookBoot[src];
-    let s = boot && !boot.hasAttribute('data-failed') ? boot : null;
+    // 이어서 쓸 수 있는 것은 "아직 받는 중"인 태그뿐이다. 이미 끝났는데(load) 데이터가 없으면
+    // 기다려도 load가 다시 오지 않으므로(끝없는 로딩) 버리고 새로 받는다.
+    let s = boot && !boot.hasAttribute('data-failed') && !boot.hasAttribute('data-done') ? boot : null;
     if (boot && !s) boot.remove();
     const fresh = !s;
     if (fresh) { s = document.createElement('script'); s.src = src; s.async = true; if (urgent) s.fetchPriority = 'high'; }
@@ -105,7 +109,12 @@ function retryFailedBooks() {
   for (const id of Object.keys(_bookFailed)) delete _bookFailed[id];
   renderFromSync();
 }
-document.addEventListener('click', e => { if (e.target.closest('.passage-retry')) retryFailedBooks(); });
+document.addEventListener('click', e => {
+  if (!e.target.closest('.passage-retry')) return;
+  // 책 목록(bible/meta.js) 자체를 못 받았으면 책 파일 이름을 알 수 없다 → 페이지를 새로 받는다
+  if (!BIBLE_META.books.length) { location.reload(); return; }
+  retryFailedBooks();
+});
 window.addEventListener('online', retryFailedBooks);
 // 날짜(일차)에 필요한 책을 조용히 미리 받는다. 실패해도 알리지 않는다(그 날을 열 때 다시 받는다).
 function prefetchDay(n, urgent) {
@@ -260,6 +269,39 @@ function isGoogleLinked() {
   return !!(info && !info.isAnonymous && info.googleEmail);
 }
 
+// === 혼자 모드: 읽음 체크는 그 날 하나만 클라우드에 쓴다 ===
+// solo를 통째로 덮어쓰면, 아직 못 받은 다른 기기의 체크가 지워진다(프로필이 도착하기 전·캐시가 옛것일 때).
+//   _profileSeen  프로필을 한 번이라도 받았는가 — 받기 전의 체크는 모아 두었다가 받은 뒤(병합 뒤)에 보낸다
+//   _cloudHasSolo 클라우드 프로필에 solo가 있는가 — 없으면(구버전 평면 문서·새 문서) 통째 저장으로 만든다
+let _profileSeen = false, _cloudHasSolo = false;
+const _soloTogglePending = {};
+function pushSoloReadDay(day, read) {
+  if (!isGoogleLinked() || !volatile.userId) return;
+  if (!_profileSeen) { _soloTogglePending[day] = read; return; }
+  if (_cloudHasSolo && Groups.setSoloReadDay) {
+    Promise.resolve(Groups.setSoloReadDay(volatile.userId, day, read)).then(ok => {
+      if (ok === false) pushSoloData({ readDays: state.readDays });
+    });
+  } else {
+    pushSoloData({ readDays: state.readDays });
+    _cloudHasSolo = true; // 방금 solo를 만들었다
+  }
+}
+// 프로필을 받아 병합을 마친 뒤에 부른다
+function noteProfile(data) {
+  _profileSeen = true;
+  if (data && data.solo && typeof data.solo === 'object') _cloudHasSolo = true;
+  const days = Object.keys(_soloTogglePending);
+  if (!days.length) return;
+  const pending = days.map(d => [d, _soloTogglePending[d]]);
+  for (const d of days) delete _soloTogglePending[d];
+  if (state.mode !== 'solo') return;
+  // 병합(합집합)이 되살렸을 수 있는 "읽음 취소"까지 다시 적용한다
+  for (const [d, read] of pending) { if (read) state.readDays[d] = true; else delete state.readDays[d]; }
+  saveState();
+  for (const [d, read] of pending) pushSoloReadDay(+d, read);
+}
+
 // 구버전(평면) 프로필 문서를 solo 형태로 정규화
 function normalizeFlatSolo(data) {
   if (!data) return null;
@@ -283,7 +325,7 @@ function subscribeSolo() {
     meta = meta || { fromCache: false, hasPendingWrites: false };
     const memoChanged = applyMemorizedFromCloud(data, meta);
     if (!meta.fromCache && !meta.hasPendingWrites) scheduleReconcile('profile');
-    if (!data) { if (memoChanged) { saveState(); renderFromSync(); } return; }
+    if (!data) { noteProfile(null); if (memoChanged) { saveState(); renderFromSync(); } return; }
     let changed = memoChanged;
     // 조 모드에서는 다른 기기의 조 포인터 변경을 적용하지 않는다(현재 조와 어긋나지 않게)
     if (state.mode !== 'group' && data.groupRef !== undefined && JSON.stringify(data.groupRef) !== JSON.stringify(state.groupRef)) {
@@ -316,6 +358,7 @@ function subscribeSolo() {
         };
       }
     }
+    noteProfile(data);
     if (changed) { saveState(); renderFromSync(); }
     else { saveState(); }
   });
@@ -729,7 +772,7 @@ function toggleRead(day) {
       .then(() => { volatile.syncStatus = 'idle'; render(); })
       .catch(e => { volatile.syncStatus = 'error'; console.error('sync', e); render(); });
   } else if (state.mode === 'solo') {
-    pushSoloData({ readDays: state.readDays });
+    pushSoloReadDay(day, !wasRead);
   }
   // 버튼·진도바를 즉시 갱신 (혼자 모드는 동기화 스냅샷이 변경 없음으로 판단해 다시 그리지 않음)
   render();
@@ -1023,6 +1066,7 @@ async function init() {
         profileTimedOut = false;
         const wasSetUp = isSetUp();
         applyCloudProfile(d, meta);
+        noteProfile(d);
         if (profileUnsub) { profileUnsub(); profileUnsub = null; }
         if (!wasSetUp && isSetUp()) {
           if (state.mode === 'group' && state.groupId) subscribeToGroup();
@@ -1035,6 +1079,7 @@ async function init() {
   });
   const rawCloud = first.d;
   applyCloudProfile(rawCloud, first.meta);
+  if (!profileTimedOut) noteProfile(rawCloud);
   // 늦게 올 프로필을 기다리는 중이 아니면, 아래 구독이 시작된 뒤 리스너 해제
   setTimeout(() => { if (!profileTimedOut && profileUnsub) { profileUnsub(); profileUnsub = null; } }, 0);
   initAfterProfile();
@@ -1095,13 +1140,6 @@ function initAfterProfile() {
     }
   } catch (e) {}
 
-  // 🙏 기도 탭 라우팅 (전역 1회 등록)
-  document.addEventListener('click', (e) => {
-    if (e.target.closest('#prayerBtn')) {
-      state.view = 'prayer'; saveState(); render();
-    }
-  });
-
   // 프로필(암송 원본·형광펜·메모·혼자 진도) 구독은 모드·화면과 무관하게 유지 (초대 화면 포함)
   ensureProfileSub();
 
@@ -1116,6 +1154,13 @@ function initAfterProfile() {
   if (_earlyRenderKey !== null && _earlyRenderKey === JSON.stringify(state)) return;
   render();
 }
+
+// 🙏 기도 탭 라우팅 (전역 1회 등록). 저장된 값으로 먼저 그린 첫 화면에서도 바로 눌리도록 init보다 먼저 건다.
+document.addEventListener('click', (e) => {
+  if (e.target.closest('#prayerBtn')) {
+    state.view = 'prayer'; saveState(); render();
+  }
+});
 
 window.addEventListener('DOMContentLoaded', init);
 
@@ -1949,18 +1994,22 @@ function renderPushRow() {
       ? '이 아이폰에서는 알림을 받을 수 없어요 (iOS 16.4 이상 필요).'
       : '이 브라우저에서는 알림을 받을 수 없어요. Chrome이나 Safari로 열어주세요.',
   }[st];
+  // 허용은 됐는데 구독을 서버에 저장하지 못한 상태: 켜진 것처럼 보이면 알림이 안 오는 이유를 알 수 없다
+  const broken = st === 'on' && Push.failed && Push.failed();
   const btn = st === 'on' ? '<button class="plan-change-btn" id="pushOffBtn">끄기</button>'
     : (st === 'off' || st === 'ask') ? '<button class="plan-change-btn" id="pushOnBtn2">켜기</button>' : '';
   return `
       <div class="form-row push-row" style="color:var(--text)">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px"><b>🔔 아침·저녁 알림</b>${btn}</div>
         <span style="color:var(--muted);font-size:.85rem">${desc}</span>
+        ${broken ? '<span role="alert" style="color:var(--bad);font-size:.85rem">알림 연결을 마치지 못했어요. 지금은 알림이 오지 않아요. <button class="link-btn" id="pushRetryBtn">다시 연결</button></span>' : ''}
         ${st === 'on' ? '<div><button class="link-btn" id="pushTestBtn">테스트 알림 보내기</button></div>' : ''}
       </div>`;
 }
 function bindPushRow() {
   const $ = id => document.getElementById(id);
   if ($('pushOnBtn2')) $('pushOnBtn2').onclick = () => pushTurnOn($('pushOnBtn2'));
+  if ($('pushRetryBtn')) $('pushRetryBtn').onclick = () => pushTurnOn($('pushRetryBtn'));
   if ($('pushOffBtn')) $('pushOffBtn').onclick = async () => {
     $('pushOffBtn').disabled = true;
     await Push.disable();
@@ -2603,8 +2652,10 @@ function renderPrayer() {
 
 // 기도제목·댓글을 쓰는 중에 다른 조원의 글이 올라와 화면을 다시 그려도 쓰던 글이 사라지지 않게 한다.
 // render()가 화면을 바꾸기 직전에 입력칸의 값을 담아 두고(capture), 다시 그린 뒤 되돌린다(restore).
-const _prayerDrafts = {};
+let _prayerDrafts = {}, _prayerDraftGroup = null;
 function capturePrayerDrafts() {
+  // 다른 조로 옮겼으면 앞의 조에서 쓰던 글은 버린다
+  if (_prayerDraftGroup !== state.groupId) { _prayerDrafts = {}; _prayerDraftGroup = state.groupId; return; }
   document.querySelectorAll('#prayerInput, textarea[id^="pedit-"], input[id^="cinput-"]').forEach(el => {
     if (el.value) _prayerDrafts[el.id] = el.value; else delete _prayerDrafts[el.id];
   });
@@ -2615,10 +2666,16 @@ function restorePrayerDrafts() {
     if (el) el.value = _prayerDrafts[id];
   }
 }
-function clearPrayerDraft(id) { delete _prayerDrafts[id]; }
+// 올리기·저장이 끝난 뒤: 기다리는 사이 화면이 다시 그려졌을 수 있으므로 "지금 화면의" 입력칸을 찾아 비운다
+function clearPrayerDraft(id) {
+  delete _prayerDrafts[id];
+  const el = document.getElementById(id);
+  if (el) el.value = '';
+}
 
 function bindPrayer() {
   const $ = id => document.getElementById(id);
+  if (_prayerDraftGroup !== state.groupId) { _prayerDrafts = {}; _prayerDraftGroup = state.groupId; }
   restorePrayerDrafts();
   $('backBtn').onclick = () => { state.view = 'main'; saveState(); render(); };
   if ($('listBtn')) $('listBtn').onclick = () => { state.view = 'list'; saveState(); render(); };
@@ -2633,7 +2690,6 @@ function bindPrayer() {
     btn.disabled = true; btn.textContent = '올리는 중...';
     try {
       await Groups.addPrayer(state.groupId, text, myDisplayName());
-      ta.value = '';
       clearPrayerDraft('prayerInput');
       ta.blur();
       render(); // 입력 중이라 미뤄둔 동기화 반영
@@ -2652,11 +2708,11 @@ function bindPrayer() {
     if (act === 'comment-toggle') el.onclick = () => toggleComments(id);
     else if (act === 'edit') el.onclick = () => { volatile.editingPrayer = id; render(); };
     // 수정칸을 비우고 다시 그린다 → capturePrayerDrafts가 그 초안을 버린다
-    else if (act === 'edit-cancel') el.onclick = () => { const ta = $(`pedit-${id}`); if (ta) ta.value = ''; volatile.editingPrayer = null; render(); };
+    else if (act === 'edit-cancel') el.onclick = () => { clearPrayerDraft(`pedit-${id}`); volatile.editingPrayer = null; render(); };
     else if (act === 'edit-save') el.onclick = async () => {
       const text = $(`pedit-${id}`).value.trim();
       if (!text) { alert('내용을 입력해주세요'); return; }
-      try { await Groups.editPrayer(state.groupId, id, text); const ta = $(`pedit-${id}`); if (ta) ta.value = ''; volatile.editingPrayer = null; render(); }
+      try { await Groups.editPrayer(state.groupId, id, text); clearPrayerDraft(`pedit-${id}`); volatile.editingPrayer = null; render(); }
       catch (e) { alert('수정 실패: ' + (e.message || e)); }
     };
     else if (act === 'del') el.onclick = async () => {
@@ -2670,7 +2726,7 @@ function bindPrayer() {
       const text = input.value.trim();
       if (!text) return;
       el.disabled = true;
-      try { await Groups.addComment(state.groupId, pid, text, myDisplayName()); input.value = ''; input.blur(); render(); }
+      try { await Groups.addComment(state.groupId, pid, text, myDisplayName()); clearPrayerDraft(`cinput-${pid}`); input.blur(); render(); }
       catch (e) { alert('댓글 실패: ' + (e.message || e)); }
       finally { el.disabled = false; }
     };

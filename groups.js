@@ -382,6 +382,19 @@
     try { await ref.set(payload, { mergeFields: Object.keys(payload) }); return true; }
     catch (e) { console.error('profile save:', e); return false; }
   }
+  // 혼자 모드 하루치 읽음만 갱신(체크) 또는 삭제(취소). solo 전체를 덮어쓰지 않아
+  // 다른 기기에서 방금 체크한 날을 지우지 않는다. 프로필에 solo가 있는 것을 확인한 뒤에만 부른다.
+  async function setSoloReadDay(uid, day, read) {
+    const FV = firebase.firestore.FieldValue;
+    try {
+      await db.collection('users').doc(uid).update(
+        new firebase.firestore.FieldPath('solo', 'readDays', String(day)), read ? true : FV.delete(),
+        'activeMode', 'solo',
+        'updatedAt', FV.serverTimestamp()
+      );
+      return true;
+    } catch (e) { console.error('solo read save:', e); return false; }
+  }
   // 프로필의 맵 필드(highlights, memos)에서 바뀐 키만 갱신. value가 null이면 그 키 삭제.
   // 전체 맵을 매번 보내지 않아 쓰기가 작다. 실패(문서 없음 등)하면 false → 호출 측이 전체 저장으로 대체.
   async function setProfileMapKeys(uid, field, entries) {
@@ -482,6 +495,7 @@
     unsubscribe,
     setReadDays,
     setReadDay,
+    setSoloReadDay,
     updateMyMember,
     updateGroupMeta,
     subscribePrayers,

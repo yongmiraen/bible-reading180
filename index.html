@@ -35,6 +35,7 @@
       s.async = true;
       s.fetchPriority = 'high'; // 비동기 스크립트는 기본 우선순위가 낮아 다른 스크립트 뒤로 밀린다
       s.addEventListener('error', function () { s.setAttribute('data-failed', '1'); });
+      s.addEventListener('load', function () { s.setAttribute('data-done', '1'); }); // app.js가 나중에 이어받을 때 "이미 끝났음"을 알 수 있게
       boot[src] = s;
       document.head.appendChild(s);
     });

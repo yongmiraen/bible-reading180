@@ -89,9 +89,11 @@ service cloud.firestore {
       allow create: if validPushSub(subId)
         && request.resource.data.keys().hasOnly(['uid', 'mode', 'groupId', 'endpoint', 'keys', 'updatedAt']);
 
-      // 다른 계정 소유였던 문서도 덮어쓸 수 있다 (같은 기기에서 계정 전환 — 주소를 아는 것이 그 기기라는 증명).
+      // 본인 문서만 고칠 수 있다. 같은 기기에서 계정을 바꾼 경우: 전 계정이 로그아웃할 때 문서를 지우고,
+      // 지우지 못해 남아 있으면 앱이 구독을 새로 받아 새 문서를 만든다(push.js).
       // 앱 몫의 필드만 바꿀 수 있어서 스크립트가 쓴 lastSent는 그대로 남는다 (앱은 merge로 쓴다).
       allow update: if validPushSub(subId)
+        && resource.data.uid == request.auth.uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'mode', 'groupId', 'endpoint', 'keys', 'updatedAt']);
 
       allow delete: if signedIn() && resource.data.uid == request.auth.uid;

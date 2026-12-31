@@ -7,7 +7,7 @@
 > **2026-12 아침·저녁 알림 기능**: 알림 구독 문서 `pushSubs/{subId}` 블록이 추가되었습니다. **알림 기능이 들어간 앱을 배포하기 전에 아래 규칙을 먼저 게시**하세요. 먼저 게시하지 않으면 알림 켜기(구독 저장)가 거부됩니다.
 > - 기기(브라우저)마다 문서 1개이고, 문서 ID는 구독 주소(endpoint)의 SHA-256 값(16진 소문자 64자)입니다.
 > - Google로 로그인한 계정만 만들고 고칠 수 있습니다(익명 계정 불가). 앱이 쓸 수 있는 필드는 `uid`, `mode`, `groupId`, `endpoint`, `keys`, `updatedAt`뿐이고, `lastSent`는 보내는 스크립트(GitHub 예약 실행, 관리자 권한)만 씁니다.
-> - 같은 기기에서 계정을 바꾸면 새 계정이 같은 문서를 덮어쓸 수 있습니다. 지우기는 문서의 `uid`가 본인일 때만, 읽기는 앱에서 모두 불가입니다.
+> - 고치기와 지우기는 문서의 `uid`가 본인일 때만 됩니다(다른 계정의 구독을 가져올 수 없음). 같은 기기에서 계정을 바꾸면 전 계정이 로그아웃할 때 문서를 지우고, 남아 있으면 앱이 구독을 새로 받아 새 문서를 만듭니다. 읽기는 앱에서 모두 불가입니다.
 
 Firebase Console > Firestore Database > Rules 에 아래 내용을 붙여넣고 Publish 합니다.
 
@@ -103,9 +103,11 @@ service cloud.firestore {
       allow create: if validPushSub(subId)
         && request.resource.data.keys().hasOnly(['uid', 'mode', 'groupId', 'endpoint', 'keys', 'updatedAt']);
 
-      // 다른 계정 소유였던 문서도 덮어쓸 수 있다 (같은 기기에서 계정 전환 — 주소를 아는 것이 그 기기라는 증명).
+      // 본인 문서만 고칠 수 있다. 같은 기기에서 계정을 바꾼 경우: 전 계정이 로그아웃할 때 문서를 지우고,
+      // 지우지 못해 남아 있으면 앱이 구독을 새로 받아 새 문서를 만든다(push.js).
       // 앱 몫의 필드만 바꿀 수 있어서 스크립트가 쓴 lastSent는 그대로 남는다 (앱은 merge로 쓴다).
       allow update: if validPushSub(subId)
+        && resource.data.uid == request.auth.uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'mode', 'groupId', 'endpoint', 'keys', 'updatedAt']);
 
       allow delete: if signedIn() && resource.data.uid == request.auth.uid;

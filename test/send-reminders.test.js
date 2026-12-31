@@ -48,7 +48,7 @@ function fakeDb(initial, { failRead } = {}) {
           return { exists: d !== undefined, data: () => structuredClone(d) };
         },
         async update(patch) {
-          if (!docs.has(p)) throw new Error('NOT_FOUND');
+          if (!docs.has(p)) throw Object.assign(new Error('NOT_FOUND'), { code: 5 }); // firebase-admin과 같은 코드
           ops.updates.push(p);
           docs.set(p, { ...docs.get(p), ...patch });
         },
@@ -113,8 +113,8 @@ test('대상 선정: 남은 일이 있는 기기에만 보내고 lastSent를 쓴
   assert.strictEqual(r.ok, true);
   const byEndpoint = Object.fromEntries(r.calls.map(c => [c.subscription.endpoint, c]));
   const a = byEndpoint[fcm('uidA')], c = byEndpoint[fcm('uidC')];
-  assert.deepStrictEqual(a.payload, { title: '오늘의 말씀 · Day 12', body: DATA.schedules['180'][11].l, url: './?from=push', tag: 'reminder' });
-  assert.deepStrictEqual(c.payload, { title: '이번 주 암송', body: '「중심되신 그리스도」 2구절 중 1구절 남았어요', url: './?from=push&go=memorize', tag: 'reminder' });
+  assert.deepStrictEqual(a.payload, { title: '오늘의 말씀 · Day 12', body: DATA.schedules['180'][11].l, url: './?from=push', tag: 'reminder', id: `${TODAY}#am` });
+  assert.deepStrictEqual(c.payload, { title: '이번 주 암송', body: '「중심되신 그리스도」 2구절 중 1구절 남았어요', url: './?from=push&go=memorize', tag: 'reminder', id: `${TODAY}#am` });
   assert.deepStrictEqual(a.subscription, { endpoint: fcm('uidA'), keys: KEYS });
   assert.deepStrictEqual(a.options, { TTL: 4 * 3600, urgency: 'normal' });
   assert.strictEqual(db.docs.get(`pushSubs/${hash(fcm('uidA'))}`).lastSent, `${TODAY}#am`);
@@ -185,6 +185,11 @@ test('보낼 대상이 있었는데 전부 실패하면 ok=false, 정리만 있�
   const [p2, d2] = sub('uidE', { endpoint: fcm('status410') });
   const onlyCleaned = await run(fakeDb({ [p2]: d2, 'users/uidE': soloUser() }));
   assert.strictEqual(onlyCleaned.ok, true);
+  // 실패는 아니지만 "한 건도 못 보냄"은 눈에 띄게 남긴다 (건수만)
+  assert.strictEqual(onlyCleaned.warnings.length, 1);
+  assert.match(onlyCleaned.warnings[0], /대상 1건.*정리/);
+  assert.ok(onlyCleaned.lines.some(l => l.startsWith('주의: ')));
+  assert.deepStrictEqual(allFail.warnings, []);
 
   const nothing = await run(fakeDb({}));
   assert.strictEqual(nothing.ok, true);
@@ -293,7 +298,7 @@ test('보낸 뒤 구독 문서가 사라졌으면(알림 끔) 되살리지 않�
   const inner = send.sendPush;
   send.sendPush = async (s, p, o) => { await inner(s, p, o); db.docs.delete(`pushSubs/${hash(s.endpoint)}`); };
   const r = await run(db, { send });
-  assert.deepStrictEqual({ sent: r.counts.sent, markFailed: r.counts.markFailed }, { sent: 2, markFailed: 2 });
+  assert.deepStrictEqual({ sent: r.counts.sent, markFailed: r.counts.markFailed }, { sent: 2, markFailed: 0 }); // 문서 없음은 실패로 세지 않는다
   assert.ok(!db.docs.has(`pushSubs/${hash(fcm('uidA'))}`));
   assert.strictEqual(r.ok, true);
 });
@@ -406,4 +411,49 @@ test('main: 설정이 빠졌으면 고정된 안내만 출력하고 1로 끝난�
   const badKey = await runMain(['am', '--dry-run'], { FIREBASE_SERVICE_ACCOUNT: JSON.stringify({ project_id: 'p', client_email: 'a@b.c', private_key: 'TOP-SECRET-KEY-BODY' }) });
   assert.strictEqual(badKey.code, 1);
   assert.ok(!badKey.out.includes('TOP-SECRET'));
+});
+
+test('보내는 내용에 날짜·시간대 표시(id)가 들어간다 — 기기가 같은 알림을 구별하는 데 쓴다', async () => {
+  const [p, d] = sub('uidA');
+  const r = await run(fakeDb({ [p]: d, 'users/uidA': soloUser() }));
+  assert.strictEqual(r.calls[0].payload.id, `${TODAY}#am`);
+  assert.strictEqual(r.calls[0].payload.tag, 'reminder');
+});
+
+test('자정이 코앞이면 보내지 않는다 (다음 날 도착하면 Day가 어긋난다)', async () => {
+  const [p, d] = sub('uidA');
+  const late = new Date('2026-12-31T14:58:30Z'); // 한국 23:58:30 → 자정까지 90초, 유효 시간 30초
+  const db = fakeDb({ [p]: d, 'users/uidA': soloUser() });
+  const r = await run(db, { opts: { now: late, slot: 'pm' } });
+  assert.deepStrictEqual({ targets: r.counts.targets, sent: r.counts.sent, late: r.counts.skippedTooLate }, { targets: 1, sent: 0, late: 1 });
+  assert.strictEqual(r.calls.length, 0);
+  assert.strictEqual(db.docs.get(p).lastSent, undefined);
+  assert.strictEqual(r.ok, true);
+  // 넉넉히 남았으면 유효 시간은 자정 1분 전까지
+  const ok = await run(fakeDb({ [p]: d, 'users/uidA': soloUser() }), { opts: { now: new Date('2026-12-31T14:50:00Z'), slot: 'pm' } });
+  assert.strictEqual(ok.counts.sent, 1);
+  assert.ok(ok.calls[0].options.TTL > 400 && ok.calls[0].options.TTL <= 540, String(ok.calls[0].options.TTL));
+});
+
+test('보냄 표시: 그사이 지워진 문서는 정상, 그 밖의 쓰기 실패는 주의로 남긴다', async () => {
+  const [p, d] = sub('uidA');
+  // 보내는 사이 사용자가 알림을 끔 → 문서 없음(code 5)
+  const gone = fakeDb({ [p]: d, 'users/uidA': soloUser() });
+  const sendThenDelete = { calls: [], sendPush: async () => { gone.docs.delete(p); } };
+  const r1 = await run(gone, { send: sendThenDelete });
+  assert.deepStrictEqual({ sent: r1.counts.sent, markFailed: r1.counts.markFailed }, { sent: 1, markFailed: 0 });
+  assert.deepStrictEqual(r1.warnings, []);
+  assert.ok(!gone.docs.has(p)); // 되살리지 않는다
+  // 쓰기 자체가 실패
+  const broken = fakeDb({ [p]: d, 'users/uidA': soloUser() });
+  const origDoc = broken.doc.bind(broken);
+  broken.doc = path => {
+    const ref = origDoc(path);
+    if (path.startsWith('pushSubs/')) ref.update = async () => { throw Object.assign(new Error('UNAVAILABLE'), { code: 14 }); };
+    return ref;
+  };
+  const r2 = await run(broken);
+  assert.deepStrictEqual({ sent: r2.counts.sent, markFailed: r2.counts.markFailed }, { sent: 1, markFailed: 1 });
+  assert.strictEqual(r2.warnings.length, 1);
+  assert.strictEqual(r2.ok, true);
 });

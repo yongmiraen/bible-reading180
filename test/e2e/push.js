@@ -204,6 +204,96 @@ async function runEngine(name, engine, dev) {
     await ctx.close();
   }
 
+  // ── 6. 엇갈림·끊김·실패 ──
+  const turnOn = async page => { await page.click('#pushOnBtn'); await page.waitForFunction(() => !document.querySelector('#pushBanner'), null, { timeout: 8000 }); };
+  const slowSave = (page, ms) => page.evaluate(ms => {
+    const real = Groups.savePushSub;
+    Groups.savePushSub = (id, d) => new Promise(r => setTimeout(r, ms)).then(() => real(id, d));
+  }, ms);
+  {
+    const { ctx, page } = await newPage();
+    await step('모드를 빠르게 바꿨다 돌아와도 구독 문서는 마지막 모드로 남는다', async () => {
+      await open(page); await turnOn(page);
+      await slowSave(page, 300);
+      // 혼자(저장됨) → 조(저장 시작) → 저장이 끝나기 전에 다시 혼자
+      await page.evaluate(() => { state.mode = 'group'; state.groupId = 'TEST01'; pushSync(); state.mode = 'solo'; state.groupId = null; pushSync(); });
+      await page.waitForTimeout(1500);
+      const d = Object.values(await mockSubs(page))[0];
+      if (!d || d.mode !== 'solo' || d.groupId !== null) throw new Error('마지막 저장이 ' + JSON.stringify(d && { mode: d.mode, groupId: d.groupId }));
+    });
+    await ctx.close();
+  }
+  {
+    const { ctx, page } = await newPage();
+    await step('구독을 저장하는 중에 설정이 풀리면(초기화) 저장이 끝난 뒤 지운다', async () => {
+      await open(page);
+      await slowSave(page, 500);
+      await page.click('#pushOnBtn');           // 저장 시작(아직 안 끝남)
+      await page.waitForTimeout(100);
+      await page.evaluate(() => { state.mode = null; state.startDate = null; state.view = 'main'; saveState(); render(); });
+      await page.waitForTimeout(1500);
+      const n = Object.keys(await mockSubs(page)).length;
+      if (n) throw new Error('구독 문서가 남음: ' + n);
+      if (await page.evaluate(() => !!Push.local().saved)) throw new Error('이 기기의 저장 표시가 남음');
+    });
+    await ctx.close();
+  }
+  {
+    const { ctx, page } = await newPage();
+    await step('인터넷이 끊겨 삭제가 끝나지 않아도 끄기·로그아웃 전 정리가 멈추지 않는다', async () => {
+      await open(page); await turnOn(page);
+      await page.evaluate(() => { Groups.deletePushSub = () => new Promise(() => {}); }); // 끝나지 않는 쓰기
+      const t0 = Date.now();
+      await page.evaluate(() => Push.forget());   // 로그아웃 전에 부르는 것
+      const forgetMs = Date.now() - t0;
+      if (forgetMs > 9000) throw new Error('forget이 ' + forgetMs + 'ms 걸림');
+      if (!(await page.evaluate(() => window.__unsubscribed))) throw new Error('서버에서 못 지웠는데 브라우저 구독이 남음');
+      // 다시 켠 뒤 설정에서 끄기
+      await page.evaluate(() => { window.__unsubscribed = false; return Push.enable(pushCtx()); });
+      await settings(page);
+      const t1 = Date.now();
+      await page.click('#pushOffBtn'); await page.waitForSelector('#pushOnBtn2', { timeout: 9000 });
+      if (!(await page.evaluate(() => window.__unsubscribed))) throw new Error('구독 해제 안 됨');
+      return `정리 ${forgetMs}ms, 끄기 ${Date.now() - t1}ms`;
+    });
+    await ctx.close();
+  }
+  {
+    const { ctx, page } = await newPage();
+    await step('이 기기의 구독 문서가 다른 계정 것이면 구독을 새로 받아 저장한다', async () => {
+      await open(page);
+      await page.evaluate(() => {
+        const real = Groups.savePushSub; let n = 0;
+        Groups.savePushSub = (id, d) => (++n === 1 ? Promise.reject(Object.assign(new Error('denied'), { code: 'permission-denied' })) : real(id, d));
+        window.__saveCalls = () => n;
+      });
+      await turnOn(page);
+      const r = await page.evaluate(() => ({ calls: window.__saveCalls(), unsub: !!window.__unsubscribed, failed: Push.failed() }));
+      if (r.calls !== 2 || !r.unsub || r.failed) throw new Error(JSON.stringify(r));
+      if (Object.keys(await mockSubs(page)).length !== 1) throw new Error('문서 없음');
+    });
+    await ctx.close();
+  }
+  {
+    const { ctx, page } = await newPage();
+    await step('구독 저장에 실패하면 설정에 알리고, 다시 연결하면 사라진다', async () => {
+      await open(page);
+      await page.evaluate(() => {
+        window.__realSave = Groups.savePushSub;
+        Groups.savePushSub = () => Promise.reject(Object.assign(new Error('offline'), { code: 'unavailable' }));
+      });
+      await turnOn(page);
+      await settings(page);
+      await page.waitForSelector('#pushRetryBtn', { timeout: 5000 });
+      if (Object.keys(await mockSubs(page)).length) throw new Error('실패했는데 문서가 있음');
+      await page.evaluate(() => { Groups.savePushSub = window.__realSave; });
+      await page.click('#pushRetryBtn');
+      await page.waitForFunction(() => !document.querySelector('#pushRetryBtn') && document.querySelector('#pushOffBtn'), null, { timeout: 5000 });
+      if (Object.keys(await mockSubs(page)).length !== 1) throw new Error('다시 연결했는데 문서 없음');
+    });
+    await ctx.close();
+  }
+
   await browser.close();
   return out;
 }
