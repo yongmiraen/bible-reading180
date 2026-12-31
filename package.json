@@ -11,5 +11,9 @@
     "@firebase/rules-unit-testing": "^3.0.4",
     "firebase": "10.13.2",
     "playwright": "1.60.0"
+  },
+  "dependencies": {
+    "firebase-admin": "^14.7.0",
+    "web-push": "^4.0.0"
   }
 }

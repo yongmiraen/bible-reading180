@@ -1,0 +1,163 @@
+// 알림 구독(pushSubs) 보안 규칙 테스트 — 에뮬레이터에서 실행:
+//   firebase emulators:exec --project demo-memorize --only firestore,auth "node --test test/rules/push-subs-rules.test.js"
+const { test, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
+const { doc, getDoc, getDocs, collection, setDoc, updateDoc, deleteDoc, serverTimestamp } = require('firebase/firestore');
+
+let env;
+const ME = 'me-uid', OTHER = 'other-uid';
+const ENDPOINT = 'https://fcm.googleapis.com/fcm/send/abc123:APA91bExample-_';
+const KEYS = { p256dh: 'BPp-256-dh-public-key', auth: 'auth-secret' };
+
+// 앱(push.js)이 문서 ID를 만드는 방법과 같아야 한다:
+//   SHA-256( endpoint를 UTF-8로 인코딩한 바이트 ) → 16진 소문자 64자
+//   브라우저: crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint)) → 바이트마다 toString(16).padStart(2, '0')
+const subId = endpoint => crypto.createHash('sha256').update(endpoint, 'utf8').digest('hex');
+
+before(async () => {
+  const [host, port] = (process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080').split(':');
+  env = await initializeTestEnvironment({
+    projectId: 'demo-memorize',
+    firestore: { rules: fs.readFileSync(path.join(__dirname, '..', '..', 'firestore.rules'), 'utf8'), host, port: +port },
+  });
+});
+after(async () => { if (env) await env.cleanup(); });
+beforeEach(async () => { await env.clearFirestore(); });
+
+const google = uid => env.authenticatedContext(uid, { firebase: { sign_in_provider: 'google.com', identities: {} } }).firestore();
+const anonymous = uid => env.authenticatedContext(uid, { firebase: { sign_in_provider: 'anonymous', identities: {} } }).firestore();
+const subRef = (db, endpoint = ENDPOINT) => doc(db, 'pushSubs', subId(endpoint));
+const subData = (uid, over = {}) => ({ uid, mode: 'solo', groupId: null, endpoint: ENDPOINT, keys: { ...KEYS }, updatedAt: serverTimestamp(), ...over });
+const seed = data => env.withSecurityRulesDisabled(ctx =>
+  setDoc(doc(ctx.firestore(), 'pushSubs', subId(data.endpoint || ENDPOINT)), { ...subData(data.uid), updatedAt: new Date(), ...data }));
+const readRaw = async (endpoint = ENDPOINT) => {
+  let out;
+  await env.withSecurityRulesDisabled(async ctx => { out = (await getDoc(doc(ctx.firestore(), 'pushSubs', subId(endpoint)))).data(); });
+  return out;
+};
+
+// ── 만들기 ──
+test('pushSubs: 본인 만들기 허용 (혼자 모드, groupId null)', async () => {
+  await assertSucceeds(setDoc(subRef(google(ME)), subData(ME)));
+});
+test('pushSubs: 본인 만들기 허용 (조 모드, 조 코드) — merge로 써도 같다', async () => {
+  await assertSucceeds(setDoc(subRef(google(ME)), subData(ME, { mode: 'group', groupId: 'TEST01' }), { merge: true }));
+});
+test('pushSubs: 문서 ID는 endpoint의 SHA-256 16진 소문자 — 대문자·다른 해시는 거부', async () => {
+  const id = subId(ENDPOINT);
+  assert.match(id, /^[0-9a-f]{64}$/);
+  const db = google(ME);
+  await assertSucceeds(setDoc(doc(db, 'pushSubs', id), subData(ME)));
+  await assertFails(setDoc(doc(db, 'pushSubs', id.toUpperCase()), subData(ME)));
+  await assertFails(setDoc(doc(db, 'pushSubs', subId(ENDPOINT + 'x')), subData(ME)));
+  await assertFails(setDoc(doc(db, 'pushSubs', 'my-device'), subData(ME)));
+});
+test('pushSubs: 해시는 UTF-8 바이트 기준 (ASCII가 아닌 글자가 섞여도 TextEncoder 결과와 일치)', async () => {
+  const endpoint = 'https://fcm.googleapis.com/fcm/send/한글-✓';
+  await assertSucceeds(setDoc(subRef(google(ME), endpoint), subData(ME, { endpoint })));
+});
+test('pushSubs: 익명 계정 거부', async () => {
+  await assertFails(setDoc(subRef(anonymous(ME)), subData(ME)));
+});
+test('pushSubs: 로그인하지 않으면 거부', async () => {
+  await assertFails(setDoc(subRef(env.unauthenticatedContext().firestore()), subData(ME)));
+});
+test('pushSubs: 다른 uid로 쓰기 거부', async () => {
+  await assertFails(setDoc(subRef(google(ME)), subData(OTHER)));
+});
+test('pushSubs: 허용 밖 필드 거부 (lastSent 포함)', async () => {
+  await assertFails(setDoc(subRef(google(ME)), subData(ME, { lastSent: '2026-12-31#am' })));
+  await assertFails(setDoc(subRef(google(ME)), subData(ME, { note: 'x' })));
+});
+test('pushSubs: mode·groupId 형식 오류 거부', async () => {
+  const db = google(ME);
+  await assertFails(setDoc(subRef(db), subData(ME, { mode: 'both' })));
+  await assertFails(setDoc(subRef(db), subData(ME, { groupId: 'G'.repeat(41) })));
+  await assertFails(setDoc(subRef(db), subData(ME, { groupId: 123 })));
+  const noGroupId = subData(ME); delete noGroupId.groupId; // groupId는 혼자 모드여도 null로 꼭 넣어야 한다
+  await assertFails(setDoc(subRef(db), noGroupId));
+});
+test('pushSubs: endpoint는 https://로 시작하고 2048자 이하', async () => {
+  const db = google(ME);
+  const http = 'http://fcm.googleapis.com/fcm/send/abc';
+  await assertFails(setDoc(subRef(db, http), subData(ME, { endpoint: http })));
+  const long = 'https://fcm.googleapis.com/' + 'a'.repeat(2048);
+  await assertFails(setDoc(subRef(db, long), subData(ME, { endpoint: long })));
+  const max = 'https://fcm.googleapis.com/'.padEnd(2048, 'a');
+  await assertSucceeds(setDoc(subRef(db, max), subData(ME, { endpoint: max })));
+});
+test('pushSubs: keys는 문자열 p256dh·auth만', async () => {
+  const db = google(ME);
+  await assertFails(setDoc(subRef(db), subData(ME, { keys: { p256dh: KEYS.p256dh } })));
+  await assertFails(setDoc(subRef(db), subData(ME, { keys: { ...KEYS, extra: 'x' } })));
+  await assertFails(setDoc(subRef(db), subData(ME, { keys: { p256dh: 1, auth: KEYS.auth } })));
+  await assertFails(setDoc(subRef(db), subData(ME, { keys: { p256dh: 'p'.repeat(201), auth: KEYS.auth } })));
+  await assertFails(setDoc(subRef(db), subData(ME, { keys: { p256dh: KEYS.p256dh, auth: 'a'.repeat(101) } })));
+  await assertFails(setDoc(subRef(db), subData(ME, { keys: 'x' })));
+});
+test('pushSubs: updatedAt은 서버 시각이어야 한다', async () => {
+  await assertFails(setDoc(subRef(google(ME)), subData(ME, { updatedAt: new Date(2020, 0, 1) })));
+});
+
+// ── 고치기 ──
+test('pushSubs: 본인 문서 mode·groupId 다시 쓰기 허용, lastSent는 그대로 남는다', async () => {
+  await seed({ uid: ME, lastSent: '2026-12-31#am' });
+  await assertSucceeds(setDoc(subRef(google(ME)), subData(ME, { mode: 'group', groupId: 'TEST01' }), { merge: true }));
+  const after = await readRaw();
+  assert.strictEqual(after.mode, 'group');
+  assert.strictEqual(after.lastSent, '2026-12-31#am');
+});
+test('pushSubs: 계정 전환 — 다른 계정 소유 문서를 덮어쓸 수 있고 lastSent는 남는다', async () => {
+  await seed({ uid: OTHER, lastSent: '2026-12-31#am' });
+  await assertSucceeds(setDoc(subRef(google(ME)), subData(ME), { merge: true }));
+  const after = await readRaw();
+  assert.strictEqual(after.uid, ME);
+  assert.strictEqual(after.lastSent, '2026-12-31#am');
+});
+test('pushSubs: 익명 계정은 덮어쓸 수 없다', async () => {
+  await seed({ uid: OTHER });
+  await assertFails(setDoc(subRef(anonymous(ME)), subData(ME), { merge: true }));
+});
+test('pushSubs: 앱은 lastSent를 바꾸거나 지울 수 없다', async () => {
+  await seed({ uid: ME, lastSent: '2026-12-31#am' });
+  const db = google(ME);
+  await assertFails(setDoc(subRef(db), subData(ME, { lastSent: '2026-12-31#pm' }), { merge: true }));
+  await assertFails(updateDoc(subRef(db), { lastSent: 'x', updatedAt: serverTimestamp() }));
+  // merge 없이 통째로 쓰면 lastSent가 지워지므로 거부된다 → 앱은 반드시 merge로 쓴다
+  await assertFails(setDoc(subRef(db), subData(ME)));
+  assert.strictEqual((await readRaw()).lastSent, '2026-12-31#am');
+});
+test('pushSubs: 고칠 때도 uid는 본인, updatedAt은 서버 시각', async () => {
+  await seed({ uid: ME });
+  const db = google(ME);
+  await assertFails(updateDoc(subRef(db), { uid: OTHER, updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(subRef(db), { mode: 'group', groupId: 'TEST01' }));
+  await assertSucceeds(updateDoc(subRef(db), { mode: 'group', groupId: 'TEST01', updatedAt: serverTimestamp() }));
+});
+test('pushSubs: 고칠 때 endpoint를 다른 주소로 바꿀 수 없다 (문서 ID와 어긋남)', async () => {
+  await seed({ uid: ME });
+  await assertFails(updateDoc(subRef(google(ME)), { endpoint: ENDPOINT + 'x', updatedAt: serverTimestamp() }));
+});
+
+// ── 지우기 ──
+test('pushSubs: 본인 문서 삭제 허용', async () => {
+  await seed({ uid: ME });
+  await assertSucceeds(deleteDoc(subRef(google(ME))));
+});
+test('pushSubs: 남의 문서 삭제 거부', async () => {
+  await seed({ uid: OTHER });
+  await assertFails(deleteDoc(subRef(google(ME))));
+  await assertFails(deleteDoc(subRef(env.unauthenticatedContext().firestore())));
+});
+
+// ── 읽기 ──
+test('pushSubs: 읽기(get·list) 거부 — 본인 문서도', async () => {
+  await seed({ uid: ME });
+  const db = google(ME);
+  await assertFails(getDoc(subRef(db)));
+  await assertFails(getDocs(collection(db, 'pushSubs')));
+});
