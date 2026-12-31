@@ -6,7 +6,11 @@ const { webkit, chromium, devices } = require('playwright');
 
 const ROOT = path.join(__dirname, '..', '..');
 const PORT = +process.env.E2E_PORT || 8765; // 체험용 서버 등과 겹치면 E2E_PORT로 바꾼다
-const BASE = `http://127.0.0.1:${PORT}/index.html`;
+// E2E_BASE를 주면 로컬 서버 대신 그 주소(배포된 사이트)를 연다. 예: E2E_BASE=https://<계정>.github.io/<저장소>/
+// 이때도 Firebase와 groups.js는 모의로 바꿔 끼우므로 실제 데이터는 읽지도 쓰지도 않는다.
+const REMOTE = (process.env.E2E_BASE || '').replace(/\/?(index\.html)?$/, '/');
+const BASE = REMOTE.length > 1 ? REMOTE + 'index.html' : `http://127.0.0.1:${PORT}/index.html`;
+const IS_REMOTE = REMOTE.length > 1;
 
 const DEVICES = [
   { key: 'iphone', engine: webkit, dev: devices['iPhone 13'] },
@@ -21,6 +25,7 @@ const DEVICES = [
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
 function startServer() {
+  if (IS_REMOTE) return Promise.resolve({ close() {} });
   return new Promise(resolve => {
     const server = http.createServer((req, res) => {
       const url = decodeURIComponent(req.url.split('?')[0]);
@@ -36,7 +41,8 @@ function startServer() {
 async function routeMocks(ctx) {
   await ctx.route(/gstatic\.com\/firebasejs\/.*-app-compat\.js/, r => r.fulfill({ path: path.join(__dirname, 'mock-firebase.js'), contentType: 'text/javascript' }));
   await ctx.route(/gstatic\.com\/firebasejs\//, r => r.fulfill({ body: '', contentType: 'text/javascript' }));
-  await ctx.route(new RegExp(`127\\.0\\.0\\.1:${PORT}/groups\\.js$`), r => r.fulfill({ path: path.join(__dirname, 'mock-groups.js'), contentType: 'text/javascript' }));
+  const origin = BASE.replace(/index\.html$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  await ctx.route(new RegExp(`^${origin}groups\\.js(\\?.*)?$`), r => r.fulfill({ path: path.join(__dirname, 'mock-groups.js'), contentType: 'text/javascript' }));
   await ctx.route(/formspree\.io/, r => r.fulfill({ status: 200, body: '{"ok":true}', contentType: 'application/json' }));
 }
 

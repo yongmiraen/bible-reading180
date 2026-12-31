@@ -50,6 +50,8 @@ async function runDevice(d) {
   const tap = sel => d.desktop ? page.click(sel, { timeout: 8000 }) : page.tap(sel, { timeout: 8000 });
   // Windows용 Playwright WebKit은 터치 탭에서 click을 합성하지 않음(실기기 iOS는 합성) → WebKit·PC는 click
   const tapEl = el => (d.desktop || d.engine === webkit) ? el.click() : el.tap();
+  // 선택자로 누르기: 찾은 직후 화면이 다시 그려져도(늦게 도착한 책·동기화) 새로 그려진 버튼을 누른다
+  const tapSel = sel => (d.desktop || d.engine === webkit) ? page.click(sel, { timeout: 8000 }) : page.tap(sel, { timeout: 8000 });
   const verse = async i => (await page.$$('.verse, .verse-compare'))[i];
   const writes = () => page.evaluate(() => ({ ...window.__mockStats, byOp: { ...window.__mockStats.byOp } }));
   const ctxObj = { d, page, R, step, shot, tap, tapEl, verse, writes, audit, START, BASE };
@@ -152,8 +154,8 @@ async function runDevice(d) {
   });
   await step('일괄 읽음', async () => {
     await tap('.goto-today-btn').catch(() => {}); await page.waitForSelector('.passage-card');
-    const b = await page.$('#bulkReadBtn'); if (!b) return '버튼 없음';
-    await tapEl(b); await page.waitForTimeout(400);
+    if (!(await page.$('#bulkReadBtn'))) return '버튼 없음';
+    await tapSel('#bulkReadBtn'); await page.waitForTimeout(400);
     return await page.$eval('.progress-text', e => e.textContent);
   });
   await step('새로고침 후 상태 유지', async () => {
@@ -236,7 +238,7 @@ async function runDevice(d) {
     await tap('#goCreate'); await page.waitForSelector('#createBtn');
     await page.fill('#groupName', '테스트조'); await page.fill('#startDate', START); await page.fill('#displayName', '홍길동');
     await tap('#createBtn'); await page.waitForSelector('#goMainBtn', { timeout: 8000 });
-    await tapEl(await page.$('#goMainBtn')); await page.waitForSelector('.passage-card', { timeout: 8000 });
+    await tapSel('#goMainBtn'); await page.waitForSelector('.passage-card', { timeout: 8000 });
     R.audits.push(await audit(page, '조 메인'));
   });
   await step('조 읽음 체크', async () => { await tap('#checkBtn'); await page.waitForSelector('#checkBtn.checked', { timeout: 3000 }); });
