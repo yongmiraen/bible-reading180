@@ -385,6 +385,23 @@
     try { await db.collection('users').doc(uid).update(...args); return true; }
     catch (e) { console.warn('per-key profile update failed, fallback to full save:', e.code || e); return false; }
   }
+  // === 아침·저녁 알림 구독 (pushSubs/{subId}) ===
+  // merge로 쓴다: 보내는 스크립트가 적은 lastSent를 지우지 않게(규칙도 앱 몫의 필드만 허용).
+  async function savePushSub(subId, data) {
+    const user = await ensureSignedIn();
+    await db.collection('pushSubs').doc(subId).set({
+      uid: user.uid,
+      mode: data.mode,
+      groupId: data.groupId || null,
+      endpoint: data.endpoint,
+      keys: { p256dh: data.keys.p256dh, auth: data.keys.auth },
+      updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true });
+  }
+  // 없는 문서나 다른 계정의 문서면 거부된다 → 부르는 쪽에서 무시한다
+  async function deletePushSub(subId) {
+    await db.collection('pushSubs').doc(subId).delete();
+  }
   async function getMemberOnce(code, uid) {
     const snap = await db.collection('groups').doc(code).collection('members').doc(uid).get();
     return snap.exists ? snap.data() : null;
@@ -475,5 +492,7 @@
     setMemoStart,
     getMemberOnce,
     removeMember,
+    savePushSub,
+    deletePushSub,
   };
 })();

@@ -248,6 +248,13 @@ header h1{font-size:1.15rem;margin:0;font-weight:700;letter-spacing:-.5px}
 .passage-wait{text-align:center;padding:28px 12px;color:var(--muted);font-size:1rem;min-height:40vh}
 .passage-wait .boot-spinner{margin:8px auto 14px}
 .passage-wait .primary{margin-top:14px;width:auto;padding:12px 28px}
+/* 아침·저녁 알림 안내 (본문 화면 위) */
+.push-banner{background:var(--accent-soft);border:1px solid var(--accent);border-radius:14px;padding:14px 16px;margin:0 0 14px}
+.push-banner b{display:block;font-size:1.02rem;margin-bottom:4px}
+.push-banner p{margin:0 0 10px;font-size:.92rem;color:var(--text);line-height:1.5}
+.push-banner .push-actions{display:flex;gap:10px;align-items:center}
+.push-banner .primary{width:auto;flex:1;padding:12px 16px;margin:0}
+.push-banner .push-no{background:none;border:0;padding:12px 10px;color:var(--muted);font:inherit;font-size:.92rem;text-decoration:underline}
 .link-btn{background:none;border:0;padding:6px 4px;color:var(--accent);font:inherit;font-weight:600;text-decoration:underline;cursor:pointer}
 
 /* Subtitles */
@@ -715,6 +722,8 @@ input:focus,textarea:focus{outline:none;border-color:var(--accent) !important;bo
   <script src="schedule-data.js"></script>
   <script src="schedule-data-365.js"></script>
   <script src="bible/meta.js"></script>
+  <script src="push-config.js"></script>
+  <script src="push.js"></script>
   <script src="app.js"></script>
   <script src="memorize.js"></script>
 </body>

@@ -966,6 +966,8 @@ async function init() {
     sessionStorage.setItem('pendingInvite', pendingInviteCode);
     history.replaceState(null, '', location.pathname);
   }
+  // 알림을 눌러 들어온 경우 (?from=push[&go=memorize])
+  if (applyPushOpen(location.search)) history.replaceState(null, '', location.pathname);
 
   try {
     const user = await Groups.authReady;
@@ -1128,6 +1130,7 @@ function render() {
 
   // 본문 화면이 아니면(로그인·처음 설정·목록·설정 등) 기다릴 본문이 없으니 글꼴을 바로 켠다
   if (volatile.needsLogin || !isSetUp() || (state.view && state.view !== 'main')) enableWebFont();
+  pushSync();
 
   // 클라우드 동기화 등으로 같은 화면을 다시 그릴 때는 읽던 위치를 유지한다.
   const pageKey = currentPageKey();
@@ -1868,6 +1871,110 @@ function bindInviteShare() {
 // === 메인 ===
 let _mainDay = null;       // 화면에 그려진 Day (버튼은 클릭 시점이 아닌 이 값 기준)
 let _mainDayAutoPinned = false;
+// === 아침·저녁 알림 (push.js) ===
+function pushCtx() {
+  return { uid: volatile.userId, mode: state.mode, groupId: state.mode === 'group' ? state.groupId : null };
+}
+// 구독 문서를 지금 계정·모드·조에 맞춘다. 설정이 풀린 상태(초기화·조 나가기 뒤)면 구독 문서를 지운다.
+// render()마다 불리지만 바뀐 것이 없으면 push.js가 바로 돌아온다.
+function pushSync() {
+  if (!window.Push || !volatile.authReady || volatile.needsLogin || !volatile.userId || !isGoogleLinked()) return;
+  if (isSetUp()) Push.sync(pushCtx()); else Push.forget();
+}
+function pushResultToast(st) {
+  toast({
+    on: '알림을 켰어요. 아침·저녁에 알려드릴게요 🔔',
+    denied: '알림이 차단되어 있어요. 휴대폰 설정에서 알림을 허용해주세요.',
+    error: '알림을 켜지 못했어요. 인터넷 연결을 확인하고 다시 시도해주세요.',
+  }[st] || '알림을 켜지 않았어요. 설정에서 언제든 켤 수 있어요.');
+}
+async function pushTurnOn(btn) {
+  if (btn) btn.disabled = true;
+  const st = await Push.enable(pushCtx());
+  pushResultToast(st);
+  render();
+}
+// 본문 화면 위 안내: 아직 허용을 묻지 않은 기기, 홈 화면에 추가하지 않은 아이폰
+function renderPushBanner() {
+  if (!window.Push) return '';
+  const st = Push.status(), L = Push.local();
+  if (st === 'ask' && !L.dismissed) {
+    return `<div class="push-banner" id="pushBanner">
+      <b>🔔 아침·저녁 알림 받기</b>
+      <p>오늘 말씀과 암송을 잊지 않게 알려드려요.</p>
+      <div class="push-actions"><button class="primary" id="pushOnBtn">알림 켜기</button><button class="push-no" id="pushNoBtn">안 받기</button></div>
+    </div>`;
+  }
+  if (st === 'ios-install' && !L.iosDismissed) {
+    return `<div class="push-banner" id="pushBanner">
+      <b>🔔 아침·저녁 알림을 받으려면</b>
+      <p>아이폰은 홈 화면에 추가해야 알림이 와요.<br>Safari 아래쪽 공유 버튼 → "홈 화면에 추가"</p>
+      <div class="push-actions"><button class="push-no" id="pushIosCloseBtn">닫기</button></div>
+    </div>`;
+  }
+  return '';
+}
+function bindPushBanner() {
+  const $ = id => document.getElementById(id);
+  if ($('pushOnBtn')) $('pushOnBtn').onclick = () => pushTurnOn($('pushOnBtn'));
+  if ($('pushNoBtn')) $('pushNoBtn').onclick = () => { Push.dismiss(); toast('알림은 설정에서 언제든 켤 수 있어요'); render(); };
+  if ($('pushIosCloseBtn')) $('pushIosCloseBtn').onclick = () => { Push.dismiss('ios'); render(); };
+}
+// 설정 화면의 알림 줄
+function renderPushRow() {
+  if (!window.Push) return '';
+  const st = Push.status();
+  const desc = {
+    on: '켜져 있어요 · 아침 7시쯤, 저녁 9시쯤<br>오늘 말씀을 안 읽었거나 이번 주 암송이 남았을 때만 알려드려요.',
+    off: '꺼져 있어요.',
+    ask: '꺼져 있어요.',
+    denied: '휴대폰 설정에서 이 앱(브라우저)의 알림이 차단되어 있어요. 차단을 풀면 켤 수 있어요.',
+    'ios-install': '아이폰은 홈 화면에 추가한 뒤에 켤 수 있어요.<br>Safari 아래쪽 공유 버튼 → "홈 화면에 추가"',
+    unsupported: Push.isIOS()
+      ? '이 아이폰에서는 알림을 받을 수 없어요 (iOS 16.4 이상 필요).'
+      : '이 브라우저에서는 알림을 받을 수 없어요. Chrome이나 Safari로 열어주세요.',
+  }[st];
+  const btn = st === 'on' ? '<button class="plan-change-btn" id="pushOffBtn">끄기</button>'
+    : (st === 'off' || st === 'ask') ? '<button class="plan-change-btn" id="pushOnBtn2">켜기</button>' : '';
+  return `
+      <div class="form-row push-row" style="color:var(--text)">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px"><b>🔔 아침·저녁 알림</b>${btn}</div>
+        <span style="color:var(--muted);font-size:.85rem">${desc}</span>
+        ${st === 'on' ? '<div><button class="link-btn" id="pushTestBtn">테스트 알림 보내기</button></div>' : ''}
+      </div>`;
+}
+function bindPushRow() {
+  const $ = id => document.getElementById(id);
+  if ($('pushOnBtn2')) $('pushOnBtn2').onclick = () => pushTurnOn($('pushOnBtn2'));
+  if ($('pushOffBtn')) $('pushOffBtn').onclick = async () => {
+    $('pushOffBtn').disabled = true;
+    await Push.disable();
+    toast('알림을 껐어요');
+    render();
+  };
+  if ($('pushTestBtn')) $('pushTestBtn').onclick = async () => {
+    toast(await Push.test() ? '테스트 알림을 보냈어요. 알림이 보이는지 확인해주세요.' : '알림을 띄우지 못했어요. 휴대폰의 알림 설정을 확인해주세요.');
+  };
+}
+// 알림을 눌러 들어온 경우: 읽기 알림이면 오늘 본문, 암송만 남은 알림이면 암송 화면
+function applyPushOpen(search) {
+  const p = new URLSearchParams(search || '');
+  if (p.get('from') !== 'push') return false;
+  state.view = p.get('go') === 'memorize' ? 'memorize' : 'main';
+  state.viewDay = null;
+  saveState();
+  return true;
+}
+if ('serviceWorker' in navigator) {
+  // 앱이 이미 열려 있을 때 알림을 누르면 sw.js가 알려준다
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (!e.data || e.data.type !== 'push-open') return;
+    let search = '';
+    try { search = new URL(e.data.url).search; } catch (err) {}
+    if (applyPushOpen(search) && volatile.authReady) render();
+  });
+}
+
 function renderMain() {
   // 조 모드: 조 정보(시작일)가 오기 전엔 날짜를 계산할 수 없음 → 로딩 표시
   if (state.mode === 'group' && !volatile.groupData) {
@@ -1913,6 +2020,7 @@ function renderMain() {
 
   return `
     ${renderHeader()}
+    ${renderPushBanner()}
     <div class="progress-wrap">
       <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
       <div class="progress-text">${totalRead} / ${TOTAL_DAYS}일 (${pct}%)</div>
@@ -1996,6 +2104,7 @@ function renderMembersPreview() {
 
 function bindMain() {
   const $ = id => document.getElementById(id);
+  bindPushBanner();
   const goDay = (n) => {
     state.viewDay = (n === calcCurrentDay()) ? null : n;
     saveState(); render();
@@ -2628,6 +2737,7 @@ function renderSettings() {
         <b>📅 통독 기간: ${TOTAL_DAYS}일</b>
         <button class="plan-change-btn" id="changePlanBtn">${TOTAL_DAYS === 180 ? '365일로 변경' : '180일로 변경'}</button>
       </div>
+${renderPushRow()}
 
       ${isGroup ? `
         <div class="form-row" style="color:var(--text)">
@@ -2699,6 +2809,7 @@ function renderGoogleSyncRow() {
 
 function bindSettings() {
   const $ = id => document.getElementById(id);
+  bindPushRow();
   $('backBtn').onclick = () => { state.view = 'main'; saveState(); render(); };
   if ($('listBtn')) $('listBtn').onclick = () => { state.view = 'list'; saveState(); render(); };
   if ($('membersBtn')) $('membersBtn').onclick = () => { state.view = 'members'; saveState(); render(); };
@@ -2822,6 +2933,7 @@ function bindSettings() {
     if (!confirm('Google 로그아웃하시겠어요?\n이 기기는 다시 익명 계정으로 돌아갑니다 (다른 기기와 분리됨). 같은 Google 계정으로 다시 로그인하면 복구 가능.')) return;
     try {
       Groups.unsubscribe();
+      if (window.Push) await Push.forget(); // 로그아웃하면 지울 권한이 없어지므로 먼저 지운다
       await Groups.signOutToAnonymous();
       state = defaultState();
       saveState();
