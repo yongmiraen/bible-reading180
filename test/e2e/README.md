@@ -7,6 +7,7 @@
 | `node test/e2e/run.js [기기]` | 7개 환경 사용 시나리오 (모의 백엔드). 기기: `iphone` `iphoneSE` `android` `galaxyS` `pcChrome` `pcEdge` `macSafari`, 묶음 `mobile` `pc` |
 | `node test/e2e/midnight.js` | 자정 넘김 시나리오 (Android·iPhone) |
 | `node test/e2e/push.js` | 아침·저녁 알림 앱 쪽 시나리오 (가짜 알림 API) + 실제 `sw.js` 등록 확인 |
+| `node test/e2e/solo-sync.js` | 혼자 모드 읽음 체크가 다른 기기의 기록을 지우지 않는지 (프로필이 늦게 오는 경우 포함) |
 | `node test/e2e/perf.js` | 열림 시간 측정: 4배 느린 CPU, LTE·느린 망, 처음 열기·다시 열기. 5초를 넘으면 실패 |
 
 - `run.js`는 로컬 서버(127.0.0.1:8765)를 직접 띄우고, Firebase 스크립트와 `groups.js`를 `mock-firebase.js`·`mock-groups.js`로 바꿔 끼운다. 실제 서버에는 아무것도 쓰지 않는다.
