@@ -156,6 +156,7 @@ service cloud.firestore {
         allow get, list: if isGroupMember(groupId);
 
         allow create: if isGroupMember(groupId)
+          && prayerId.matches('^[A-Za-z0-9_-]{1,64}$') // 문서 ID가 화면의 HTML에 들어가므로 안전한 글자만
           && request.resource.data.authorUid == request.auth.uid
           && request.resource.data.keys().hasOnly(['authorUid', 'authorName', 'text', 'createdAt', 'updatedAt'])
           && request.resource.data.text is string
@@ -181,6 +182,7 @@ service cloud.firestore {
           allow get, list: if isGroupMember(groupId);
 
           allow create: if isGroupMember(groupId)
+            && commentId.matches('^[A-Za-z0-9_-]{1,64}$')
             && request.resource.data.authorUid == request.auth.uid
             && request.resource.data.keys().hasOnly(['authorUid', 'authorName', 'text', 'createdAt'])
             && request.resource.data.text is string

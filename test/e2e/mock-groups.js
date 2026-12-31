@@ -66,6 +66,13 @@
       if (!m) throw Object.assign(new Error('not-found'), { code: 'not-found' });
       m.readDays = clone(readDays); count('setReadDays', { readDays }); persist(); emitMembers(c);
     },
+    async setReadDay(c, day, read) {
+      const m = (db.members[c] || {})[uid];
+      if (!m) throw Object.assign(new Error('not-found'), { code: 'not-found' });
+      m.readDays = m.readDays || {};
+      if (read) m.readDays[day] = true; else delete m.readDays[day];
+      count('setReadDays', { day, read }); persist(); emitMembers(c); // 쓰기 횟수는 setReadDays와 같은 이름으로 센다
+    },
     async updateMyMember(c, patch) {
       const m = (db.members[c] || {})[uid];
       if (!m) throw Object.assign(new Error('not-found'), { code: 'not-found' });

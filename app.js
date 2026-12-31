@@ -455,8 +455,18 @@ function loadState() {
   return merged;
 }
 
+// 저장 공간이 가득 찼거나 막혀 있어도(개인정보 보호 모드 등) 앱이 멈추지 않게 한다. 안내는 한 번만.
+let _saveWarned = false;
 function saveState() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (e) {
+    console.error('saveState', e);
+    if (!_saveWarned) {
+      _saveWarned = true;
+      setTimeout(() => { try { toast('이 기기에 저장하지 못했어요. 저장 공간을 확인해주세요.'); } catch (err) {} }, 0);
+    }
+  }
 }
 
 // === 날짜/일수 계산 ===
@@ -502,7 +512,7 @@ function fmtDayDate(n, short) {
 }
 
 // 본문 글자 크기 (px). 설정한 적 없으면 18px.
-const FONT_SIZES = [16, 18, 20, 22, 24];
+const FONT_SIZES = [16, 18, 20, 22, 24, 28];
 function verseFontSize() {
   const v = +state.fontSize;
   return FONT_SIZES.includes(v) ? v : 18;
@@ -714,7 +724,8 @@ function toggleRead(day) {
   if (!wasRead) logEvent('mark_read', { day, mode: state.mode });
   if (state.mode === 'group' && state.groupId) {
     volatile.syncStatus = 'syncing';
-    Groups.setReadDays(state.groupId, state.readDays)
+    // 그 날 하나만 갱신한다. 읽음 기록 전체를 덮어쓰면 다른 기기에서 방금 체크한 날이 지워질 수 있다.
+    (Groups.setReadDay ? Groups.setReadDay(state.groupId, day, !wasRead) : Groups.setReadDays(state.groupId, state.readDays))
       .then(() => { volatile.syncStatus = 'idle'; render(); })
       .catch(e => { volatile.syncStatus = 'error'; console.error('sync', e); render(); });
   } else if (state.mode === 'solo') {
@@ -1052,6 +1063,8 @@ function applyCloudProfile(rawCloud, meta) {
         state.mode = 'group';
         state.groupId = state.groupRef.groupId;
         state.displayName = state.groupRef.displayName || '';
+        // 플랜은 조원 문서가 도착하면 그 값으로 바뀐다. 그 전까지 180일로 두어 "플랜 선택" 화면이 먼저 뜨지 않게 한다.
+        if (!state.plan) { state.plan = '180'; applyPlan('180'); }
       } else if (merged.solo && merged.solo.startDate) {
         state.mode = 'solo';
         state.plan = merged.solo.plan;
@@ -1131,6 +1144,8 @@ function render() {
   // 본문 화면이 아니면(로그인·처음 설정·목록·설정 등) 기다릴 본문이 없으니 글꼴을 바로 켠다
   if (volatile.needsLogin || !isSetUp() || (state.view && state.view !== 'main')) enableWebFont();
   pushSync();
+
+  if (state.view === 'prayer') capturePrayerDrafts();
 
   // 클라우드 동기화 등으로 같은 화면을 다시 그릴 때는 읽던 위치를 유지한다.
   const pageKey = currentPageKey();
@@ -2341,8 +2356,8 @@ function renderMembers() {
     const planTag = mTotal === 365 ? '<span class="plan-tag t365">365일</span>' : '<span class="plan-tag t180">180일</span>';
     const isDupOfMe = !isMe && myName !== '' && (m.displayName || '').trim() === myName;
     let actions = '';
-    if (isDupOfMe) actions += `<button class="prayer-mini-btn" data-act="merge-old" data-uid="${m.uid}">🔁 내 이전 기록 합치기</button>`;
-    else if (iAmOwner && !isMe) actions += `<button class="prayer-mini-btn ghost danger-text" data-act="del-member" data-uid="${m.uid}">삭제</button>`;
+    if (isDupOfMe) actions += `<button class="prayer-mini-btn" data-act="merge-old" data-uid="${escapeHtml(m.uid)}">🔁 내 이전 기록 합치기</button>`;
+    else if (iAmOwner && !isMe) actions += `<button class="prayer-mini-btn ghost danger-text" data-act="del-member" data-uid="${escapeHtml(m.uid)}">삭제</button>`;
     return `<div class="member-row ${isMe?'me':''}">
       <span class="member-name">${escapeHtml(m.displayName || '익명')}${isMe?'<span class="you-tag">나</span>':''}${planTag}</span>
       <span class="member-progress"><b>${days}</b>/${mTotal}일 (${pct}%)</span>
@@ -2376,7 +2391,8 @@ async function mergeOldSelf(oldUid) {
   const old = volatile.members.find(m => m.uid === oldUid);
   if (!old || !code) return;
   const oldDays = countReadDays(old.readDays, memberTotalDays(old));
-  if (!confirm(`이전 계정의 진도(${oldDays}일)를 지금 계정으로 합치고, 이전 항목은 정리할까요?`)) return;
+  // 이름이 같다는 것만으로 보이는 버튼이라, 같은 이름의 다른 조원일 수 있음을 분명히 알린다
+  if (!confirm(`"${old.displayName || '익명'}" 항목(읽은 날 ${oldDays}일)이 본인의 이전 기록이 맞나요?\n\n같은 이름의 다른 조원이라면 [취소]를 눌러주세요.\n[확인]을 누르면 그 진도를 지금 계정에 합치고, 그 항목은 조원 목록에서 지웁니다.`)) return;
   try {
     const merged = window.StateLogic.mergeReadDays(state.readDays, old.readDays);
     await Groups.setReadDays(code, merged);
@@ -2517,6 +2533,8 @@ function toggleComments(prayerId) {
 }
 
 function renderPrayerCard(p) {
+  // 문서 ID는 다른 조원이 정할 수 있는 값이라 속성에 넣기 전에 반드시 이스케이프한다
+  const pid = escapeHtml(p.id);
   const name = memberName(p.authorUid, p.authorName);
   const isMine = p.authorUid === volatile.userId;
   const canManage = isMine || isGroupOwner();
@@ -2527,10 +2545,10 @@ function renderPrayerCard(p) {
   if (volatile.editingPrayer === p.id) {
     return `<div class="prayer-card">
       <div class="prayer-head"><span class="prayer-author">${escapeHtml(name)}${isMine?'<span class="you-tag">나</span>':''}</span></div>
-      <textarea class="prayer-edit-area" id="pedit-${p.id}" rows="3" maxlength="1000">${escapeHtml(p.text)}</textarea>
+      <textarea class="prayer-edit-area" id="pedit-${pid}" rows="3" maxlength="1000">${escapeHtml(p.text)}</textarea>
       <div class="prayer-actions">
-        <button class="prayer-mini-btn" data-act="edit-save" data-id="${p.id}">저장</button>
-        <button class="prayer-mini-btn ghost" data-act="edit-cancel" data-id="${p.id}">취소</button>
+        <button class="prayer-mini-btn" data-act="edit-save" data-id="${pid}">저장</button>
+        <button class="prayer-mini-btn ghost" data-act="edit-cancel" data-id="${pid}">취소</button>
       </div>
     </div>`;
   }
@@ -2544,12 +2562,12 @@ function renderPrayerCard(p) {
         const cCanDel = c.authorUid === volatile.userId || isGroupOwner();
         return `<div class="comment-row">
           <span class="comment-body"><b>${escapeHtml(cName)}</b> ${escapeHtml(c.text)}</span>
-          ${cCanDel ? `<button class="comment-del-btn" data-act="comment-del" data-pid="${p.id}" data-cid="${c.id}" title="삭제">✕</button>` : ''}
+          ${cCanDel ? `<button class="comment-del-btn" data-act="comment-del" data-pid="${pid}" data-cid="${escapeHtml(c.id)}" title="삭제">✕</button>` : ''}
         </div>`;
       }).join('') || '<p class="comment-empty">첫 댓글을 남겨보세요</p>'}
       <div class="comment-compose">
-        <input type="text" class="comment-input" id="cinput-${p.id}" maxlength="500" placeholder="응원/기도 댓글...">
-        <button class="comment-send-btn" data-act="comment-send" data-pid="${p.id}">등록</button>
+        <input type="text" class="comment-input" id="cinput-${pid}" maxlength="500" placeholder="응원/기도 댓글...">
+        <button class="comment-send-btn" data-act="comment-send" data-pid="${pid}">등록</button>
       </div>
     </div>` : '';
 
@@ -2560,9 +2578,9 @@ function renderPrayerCard(p) {
     </div>
     <div class="prayer-text">${escapeHtml(p.text)}</div>
     <div class="prayer-actions">
-      <button class="prayer-mini-btn ghost" data-act="comment-toggle" data-id="${p.id}">💬 댓글${comments.length?` ${comments.length}`:''}</button>
-      ${canManage ? `<button class="prayer-mini-btn ghost" data-act="edit" data-id="${p.id}">수정</button>
-      <button class="prayer-mini-btn ghost danger-text" data-act="del" data-id="${p.id}">삭제</button>` : ''}
+      <button class="prayer-mini-btn ghost" data-act="comment-toggle" data-id="${pid}">💬 댓글${comments.length?` ${comments.length}`:''}</button>
+      ${canManage ? `<button class="prayer-mini-btn ghost" data-act="edit" data-id="${pid}">수정</button>
+      <button class="prayer-mini-btn ghost danger-text" data-act="del" data-id="${pid}">삭제</button>` : ''}
     </div>
     ${commentsHtml}
   </div>`;
@@ -2583,8 +2601,25 @@ function renderPrayer() {
     <div id="prayerFeed">${feed}</div>`;
 }
 
+// 기도제목·댓글을 쓰는 중에 다른 조원의 글이 올라와 화면을 다시 그려도 쓰던 글이 사라지지 않게 한다.
+// render()가 화면을 바꾸기 직전에 입력칸의 값을 담아 두고(capture), 다시 그린 뒤 되돌린다(restore).
+const _prayerDrafts = {};
+function capturePrayerDrafts() {
+  document.querySelectorAll('#prayerInput, textarea[id^="pedit-"], input[id^="cinput-"]').forEach(el => {
+    if (el.value) _prayerDrafts[el.id] = el.value; else delete _prayerDrafts[el.id];
+  });
+}
+function restorePrayerDrafts() {
+  for (const id of Object.keys(_prayerDrafts)) {
+    const el = document.getElementById(id);
+    if (el) el.value = _prayerDrafts[id];
+  }
+}
+function clearPrayerDraft(id) { delete _prayerDrafts[id]; }
+
 function bindPrayer() {
   const $ = id => document.getElementById(id);
+  restorePrayerDrafts();
   $('backBtn').onclick = () => { state.view = 'main'; saveState(); render(); };
   if ($('listBtn')) $('listBtn').onclick = () => { state.view = 'list'; saveState(); render(); };
   if ($('settingsBtn')) $('settingsBtn').onclick = () => { state.view = 'settings'; saveState(); render(); };
@@ -2599,6 +2634,7 @@ function bindPrayer() {
     try {
       await Groups.addPrayer(state.groupId, text, myDisplayName());
       ta.value = '';
+      clearPrayerDraft('prayerInput');
       ta.blur();
       render(); // 입력 중이라 미뤄둔 동기화 반영
     } catch (e) {
@@ -2615,11 +2651,12 @@ function bindPrayer() {
     const id = el.getAttribute('data-id');
     if (act === 'comment-toggle') el.onclick = () => toggleComments(id);
     else if (act === 'edit') el.onclick = () => { volatile.editingPrayer = id; render(); };
-    else if (act === 'edit-cancel') el.onclick = () => { volatile.editingPrayer = null; render(); };
+    // 수정칸을 비우고 다시 그린다 → capturePrayerDrafts가 그 초안을 버린다
+    else if (act === 'edit-cancel') el.onclick = () => { const ta = $(`pedit-${id}`); if (ta) ta.value = ''; volatile.editingPrayer = null; render(); };
     else if (act === 'edit-save') el.onclick = async () => {
       const text = $(`pedit-${id}`).value.trim();
       if (!text) { alert('내용을 입력해주세요'); return; }
-      try { await Groups.editPrayer(state.groupId, id, text); volatile.editingPrayer = null; render(); }
+      try { await Groups.editPrayer(state.groupId, id, text); const ta = $(`pedit-${id}`); if (ta) ta.value = ''; volatile.editingPrayer = null; render(); }
       catch (e) { alert('수정 실패: ' + (e.message || e)); }
     };
     else if (act === 'del') el.onclick = async () => {

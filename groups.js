@@ -201,6 +201,16 @@
     });
   }
 
+  // 하루치 읽음만 갱신(체크) 또는 삭제(취소). 전체 맵을 덮어쓰지 않아 두 기기가 엇갈려도 서로의 체크를 지우지 않는다.
+  async function setReadDay(code, day, read) {
+    const user = await ensureSignedIn();
+    const FV = firebase.firestore.FieldValue;
+    await db.collection('groups').doc(code).collection('members').doc(user.uid).update(
+      new firebase.firestore.FieldPath('readDays', String(day)), read ? true : FV.delete(),
+      'updatedAt', FV.serverTimestamp()
+    );
+  }
+
   // 내 조원 문서의 여러 필드를 한 번에(원자적으로) 갱신 — 예: 플랜 변경 시 plan + readDays
   async function updateMyMember(code, patch) {
     const user = await ensureSignedIn();
@@ -471,6 +481,7 @@
     subscribeGroup,
     unsubscribe,
     setReadDays,
+    setReadDay,
     updateMyMember,
     updateGroupMeta,
     subscribePrayers,

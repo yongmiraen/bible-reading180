@@ -189,6 +189,17 @@ test('joinGroup: 기존 조원 재참가는 이름·plan만 갱신하고 기록 
   assert.deepStrictEqual(m.memorized, { '고후5:17': '2026-11-23' });
 });
 
+test('setReadDay: 두 기기가 서로 다른 날을 체크해도 둘 다 남고, 취소는 그 날만 지운다', async () => {
+  const d = await device();
+  const code = await newGroup(d);
+  await run(d, code => Groups.setReadDays(code, { 1: true }), code);
+  // 같은 사용자의 두 기기가 각자 예전 상태(1일차만 읽음)를 들고 서로 다른 날을 체크
+  await run(d, code => Promise.all([Groups.setReadDay(code, 2, true), Groups.setReadDay(code, 3, true)]), code);
+  assert.deepStrictEqual((await member(d, code)).readDays, { 1: true, 2: true, 3: true });
+  await run(d, code => Groups.setReadDay(code, 2, false), code);
+  assert.deepStrictEqual((await member(d, code)).readDays, { 1: true, 3: true });
+});
+
 test('setMemoStart: 조장 설정 가능, 조원은 거부', async () => {
   const owner = await device();
   const code = await newGroup(owner);
