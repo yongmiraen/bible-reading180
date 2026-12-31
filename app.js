@@ -17,18 +17,13 @@ const SITE_URL = location.origin + location.pathname;
 function inviteLink(code) { return `${SITE_URL}?join=${code}`; }
 const FEEDBACK_ENDPOINT = 'https://formspree.io/f/mdajorvp';
 
-// === 장별 마지막 절 캐시 ===
+// === 장별 마지막 절 ===
+// bible/meta.js(생성물)가 책 순서와 장별 마지막 절을 준다. 본문 전체를 받아 세지 않는다.
+const BIBLE_META = window.BIBLE_META || { books: [], chapters: {} };
 const CHAPTER_LENGTHS = {};
-(function () {
-  const ref = (window.BIBLES && window.BIBLES.GAE) || {};
-  for (const key in ref) {
-    const m = key.match(/^(.+?)(\d+):(\d+)$/);
-    if (!m) continue;
-    const ck = m[1] + ':' + m[2];
-    const v = +m[3];
-    if (!CHAPTER_LENGTHS[ck] || v > CHAPTER_LENGTHS[ck]) CHAPTER_LENGTHS[ck] = v;
-  }
-})();
+for (const b of BIBLE_META.books) {
+  (BIBLE_META.chapters[b] || []).forEach((n, i) => { CHAPTER_LENGTHS[b + ':' + (i + 1)] = n; });
+}
 
 // 번역본 라벨
 const VERSION_LABEL = { GAE: '개역개정', SAENEW: '새번역', NIV: 'NIV', ESV: 'ESV' };
@@ -40,34 +35,86 @@ function bibleDict(v) { return (window.BIBLES && window.BIBLES[v]) || {}; }
 const MEMO_IDS = new Set((window.MemorizeLogic && window.MEMORIZE72)
   ? window.MemorizeLogic.listVerses(window.MEMORIZE72).map(v => v.id) : []);
 
-// === 번역본 지연 로드 ===
-// 개역개정(bible/GAE.js)만 처음에 받고, 새번역·NIV·ESV는 비교 보기를 켤 때 받는다.
-const _versionLoads = {};
-function isVersionLoaded(v) { return !!(window.BIBLES && window.BIBLES[v]); }
-function loadVersion(v) {
-  if (isVersionLoaded(v)) return Promise.resolve();
-  if (_versionLoads[v]) return _versionLoads[v];
-  _versionLoads[v] = new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = `bible/${v}.js`;
-    s.async = true;
-    s.onload = () => (isVersionLoaded(v) ? resolve() : reject(new Error(v + ' 데이터 없음')));
-    s.onerror = () => reject(new Error(v + ' 로드 실패'));
-    document.head.appendChild(s);
-  }).catch(e => {
-    delete _versionLoads[v]; // 다음에 다시 시도할 수 있게
-    toast(`${VERSION_LABEL[v]} 본문을 불러오지 못했어요. 인터넷 연결을 확인해주세요.`);
+// === 본문 지연 로드 (책 단위) ===
+// 성경 전체(번역본마다 4~6MB)를 받지 않고, 지금 보는 날에 필요한 책만 받는다: bible/<번역>/<NN>.js
+// 책 파일은 window.BIBLES[번역]에 절을 합치고 window.BIBLE_LOADED['번역/책']을 표시한다.
+const _bookLoads = {};   // 받는 중인 것: { 'GAE/창': Promise }
+const _bookFailed = {};  // 받다가 실패한 것 — 자동으로 다시 받지 않는다(다시 그리기 → 재시도 → 실패의 반복 방지)
+function isBookLoaded(v, book) { return !!(window.BIBLE_LOADED && window.BIBLE_LOADED[v + '/' + book]); }
+function bookFile(v, book) {
+  const i = BIBLE_META.books.indexOf(book);
+  return i < 0 ? null : `bible/${v}/${String(i + 1).padStart(2, '0')}.js`;
+}
+// urgent: 지금 화면에 필요한 책(우선순위 높임). 미리 받기는 기본(낮음) 우선순위로 둔다.
+function loadBook(v, book, urgent) {
+  const id = v + '/' + book;
+  if (isBookLoaded(v, book)) return Promise.resolve();
+  if (_bookLoads[id]) return _bookLoads[id];
+  const src = bookFile(v, book);
+  if (!src) return Promise.reject(new Error('알 수 없는 책: ' + book));
+  delete _bookFailed[id];
+  _bookLoads[id] = new Promise((resolve, reject) => {
+    // index.html의 시작 스크립트가 이미 받기 시작한 파일이면 그 태그를 이어서 쓴다(두 번 받지 않게)
+    const boot = window.__bookBoot && window.__bookBoot[src];
+    if (boot) delete window.__bookBoot[src];
+    let s = boot && !boot.hasAttribute('data-failed') ? boot : null;
+    if (boot && !s) boot.remove();
+    const fresh = !s;
+    if (fresh) { s = document.createElement('script'); s.src = src; s.async = true; if (urgent) s.fetchPriority = 'high'; }
+    s.addEventListener('load', () => (isBookLoaded(v, book) ? resolve() : reject(new Error(id + ' 데이터 없음'))));
+    s.addEventListener('error', () => { s.remove(); reject(new Error(id + ' 로드 실패')); });
+    if (fresh) document.head.appendChild(s);
+  }).then(() => { delete _bookLoads[id]; }, e => {
+    delete _bookLoads[id];
+    _bookFailed[id] = true;
     throw e;
   });
-  return _versionLoads[v];
+  return _bookLoads[id];
 }
-// 지금 보기에 필요한 번역본 중 아직 없는 것을 받고, 다 받으면 다시 그린다.
-function ensureVersions(view) {
-  const missing = view.filter(v => !isVersionLoaded(v));
-  if (missing.length) {
-    Promise.all(missing.map(loadVersion)).then(() => renderFromSync(), () => {});
+// 본문을 그리는 데 필요한 번역본: 개역개정은 항상(절 순서·소제목의 기준), 그리고 지금 보는 번역본
+function versionsNeeded(view) { return [...new Set(['GAE', ...view])]; }
+function rangeBooks(ranges) { return [...new Set((ranges || []).map(r => r[0]))]; }
+// 필요한 (번역본, 책) 중 아직 없는 것을 받기 시작하고, 다 받으면 다시 그린다.
+// 반환: { loading: [받는 중인 번역본], failed: [실패한 번역본] }
+let _bookToastAt = 0;
+function ensureBooks(view, books) {
+  const loading = new Set(), failed = new Set(), jobs = [];
+  for (const v of versionsNeeded(view)) for (const b of books) {
+    if (isBookLoaded(v, b)) continue;
+    if (_bookFailed[v + '/' + b]) { failed.add(v); continue; }
+    loading.add(v);
+    jobs.push(loadBook(v, b, true));
   }
-  return missing;
+  if (jobs.length) {
+    Promise.all(jobs).then(() => renderFromSync(), () => {
+      if (Date.now() - _bookToastAt > 3000) { // 여러 책이 한꺼번에 실패해도 안내는 한 번
+        _bookToastAt = Date.now();
+        toast('본문을 불러오지 못했어요. 인터넷 연결을 확인해주세요.');
+      }
+      renderFromSync();
+    });
+  }
+  return { loading: [...loading], failed: [...failed] };
+}
+function areBooksLoaded(view, books) {
+  return versionsNeeded(view).every(v => books.every(b => isBookLoaded(v, b)));
+}
+// 실패한 책 다시 받기 ("다시 시도" 버튼, 인터넷이 돌아왔을 때)
+function retryFailedBooks() {
+  if (!Object.keys(_bookFailed).length) return;
+  for (const id of Object.keys(_bookFailed)) delete _bookFailed[id];
+  renderFromSync();
+}
+document.addEventListener('click', e => { if (e.target.closest('.passage-retry')) retryFailedBooks(); });
+window.addEventListener('online', retryFailedBooks);
+// 날짜(일차)에 필요한 책을 조용히 미리 받는다. 실패해도 알리지 않는다(그 날을 열 때 다시 받는다).
+function prefetchDay(n, urgent) {
+  const entry = n >= 1 && n <= TOTAL_DAYS ? getDay(n) : null;
+  if (!entry || !entry.r) return;
+  const view = sortVersions(normalizeBibleView(state.bibleView));
+  for (const v of versionsNeeded(view)) for (const b of rangeBooks(entry.r)) {
+    if (!isBookLoaded(v, b) && !_bookFailed[v + '/' + b]) loadBook(v, b, urgent).catch(() => { delete _bookFailed[v + '/' + b]; });
+  }
 }
 function sortVersions(arr) {
   return [...arr].sort((a,b) => VERSION_ORDER.indexOf(a) - VERSION_ORDER.indexOf(b));
@@ -159,6 +206,53 @@ let volatile = {
 let pendingInviteCode = null;
 let lastInviteCode = null;
 let soloUnsub = null;
+
+// === 조 정보 캐시 (이 기기에만) ===
+// 조 모드는 조 시작일을 알아야 오늘이 몇 일차인지 계산할 수 있다. 앱을 열 때마다 서버 응답을
+// 기다리지 않도록 마지막으로 받은 조 정보를 저장해 두고, 같은 조면 그 값으로 먼저 그린다.
+// 서버에서 새 값이 오면 바로 덮어쓴다.
+const GROUP_CACHE_KEY = 'bible180_group_cache_v1';
+function cachedGroupData(groupId) {
+  try {
+    const c = JSON.parse(localStorage.getItem(GROUP_CACHE_KEY));
+    if (c && groupId && c.groupId === groupId && c.data && /^\d{4}-\d{2}-\d{2}$/.test(c.data.startDate || '')) return c.data;
+  } catch (e) {}
+  return null;
+}
+function cacheGroupData(groupId, g) {
+  if (!groupId || !g) return;
+  const data = { name: g.name || '', startDate: g.startDate || null, owner: g.owner || null };
+  if (g.memoStart) data.memoStart = g.memoStart;
+  try {
+    const next = JSON.stringify({ groupId, data });
+    if (localStorage.getItem(GROUP_CACHE_KEY) !== next) localStorage.setItem(GROUP_CACHE_KEY, next);
+  } catch (e) {}
+}
+function clearGroupCache() { try { localStorage.removeItem(GROUP_CACHE_KEY); } catch (e) {} }
+// 화면에 쓰이는 조 정보만 뽑은 비교용 키
+function groupDataKey(g) { return g ? JSON.stringify([g.name || '', g.startDate || null, g.owner || null, g.memoStart || null]) : ''; }
+if (state.mode === 'group' && state.groupId) volatile.groupData = cachedGroupData(state.groupId);
+
+// 오늘 볼 책을 로그인 확인·동기화보다 먼저 받기 시작한다 (스크립트가 실행되는 즉시)
+const _hadBootHint = !!window.__bookBoot;
+try { prefetchDay(getViewDay(), true); } catch (e) {}
+// 첫 화면을 그리기 직전에: 시작 스크립트가 미리 받던 오늘 책이 곧 도착할 것 같으면 잠깐 기다렸다가
+// 본문까지 한 번에 그린다(틀만 그렸다가 통째로 다시 그리면 느린 휴대폰에서 그만큼 늦어진다).
+// 미리 받던 것이 없으면(처음 여는 기기) 기다리지 않고 틀부터 보여 준다.
+let _earlyRenderKey = null;
+function waitBootBooks(ms) {
+  try {
+    if (!_hadBootHint || (state.view && state.view !== 'main')) return Promise.resolve();
+    const entry = getDay(getViewDay());
+    const view = sortVersions(normalizeBibleView(state.bibleView));
+    const jobs = [];
+    for (const v of versionsNeeded(view)) for (const b of rangeBooks(entry && entry.r)) {
+      if (_bookLoads[v + '/' + b]) jobs.push(_bookLoads[v + '/' + b].catch(() => {}));
+    }
+    if (!jobs.length) return Promise.resolve();
+    return Promise.race([Promise.all(jobs), new Promise(r => setTimeout(r, ms))]);
+  } catch (e) { return Promise.resolve(); }
+}
 
 // Google 로그인 여부
 function isGoogleLinked() {
@@ -461,9 +555,18 @@ function renderRangesHTML(ranges) {
   const view = sortVersions(normalizeBibleView(state.bibleView));
   const isCompare = view.length > 1;
   const parts = [];
-  const loading = ensureVersions(view);
-  if (loading.length) {
-    parts.push(`<p class="bible-toggle-hint">⏳ ${loading.map(v => VERSION_LABEL[v]).join(', ')} 본문을 불러오는 중…</p>`);
+  const books = rangeBooks(ranges);
+  const need = ensureBooks(view, books);
+  // 개역개정(절 순서의 기준)이 아직 없으면 본문을 그릴 수 없다 → 안내만
+  if (!books.every(b => isBookLoaded('GAE', b))) {
+    return need.failed.length
+      ? `<div class="passage-wait" role="alert"><p>본문을 불러오지 못했어요.<br>인터넷 연결을 확인해주세요.</p><button class="primary passage-retry">다시 시도</button></div>`
+      : `<div class="passage-wait" aria-live="polite"><div class="boot-spinner" aria-hidden="true"></div><p>본문을 불러오는 중…</p></div>`;
+  }
+  if (need.loading.length) {
+    parts.push(`<p class="bible-toggle-hint">⏳ ${need.loading.map(v => VERSION_LABEL[v]).join(', ')} 본문을 불러오는 중…</p>`);
+  } else if (need.failed.length) {
+    parts.push(`<p class="bible-toggle-hint" role="alert">${need.failed.map(v => VERSION_LABEL[v]).join(', ')} 본문을 불러오지 못했어요. <button class="passage-retry link-btn">다시 시도</button></p>`);
   }
   for (const range of ranges) {
     const book = range[0];
@@ -633,8 +736,11 @@ function subscribeToGroup() {
         exitGroup();
         return;
       }
+      // 저장해 둔 조 정보로 이미 그렸고 서버 값도 같으면 다시 그리지 않는다
+      const same = groupDataKey(volatile.groupData) === groupDataKey(groupData);
       volatile.groupData = groupData;
-      renderFromSync();
+      cacheGroupData(state.groupId, groupData);
+      if (!same) renderFromSync();
     },
     (members) => {
       const before = state.plan + JSON.stringify(state.readDays);
@@ -798,6 +904,7 @@ function switchToGroup() {
     state.view = 'main';
     saveState();
     persistActiveMode();
+    if (!volatile.groupData) volatile.groupData = cachedGroupData(state.groupId);
     subscribeToGroup();
     ensureProfileSub();
     scheduleReconcile('switch-group');
@@ -824,6 +931,7 @@ function exitGroup() {
   saveState();
   volatile.groupData = null;
   volatile.members = [];
+  clearGroupCache();
   if (volatile.userId && isGoogleLinked()) Groups.saveProfile(volatile.userId, { activeMode: null, groupRef: null });
   render();
 }
@@ -881,6 +989,14 @@ async function init() {
     return;
   }
   volatile.needsLogin = false;
+
+  // 이미 설정을 마친 기기는 프로필을 기다리지 않고 저장된 값으로 바로 그린다(열림 속도).
+  // 프로필·조 정보가 도착하면 아래 흐름이 바뀐 부분만 다시 그린다.
+  if (!pendingInviteCode && isSetUp()) {
+    await waitBootBooks(400);
+    _earlyRenderKey = JSON.stringify(state);
+    render();
+  }
 
   // 클라우드 프로필 로드 → 마지막 화면/조/혼자 복원 (기기 간)
   // 4초 안에 안 오면 일단 진행하되, 늦게 도착한 프로필도 반영한다(느린 모바일 망).
@@ -981,6 +1097,8 @@ function initAfterProfile() {
   }
 
   if (state.mode === 'group' && state.groupId) subscribeToGroup();
+  // 프로필을 받았는데 바뀐 것이 없으면, 방금 그린 화면을 통째로 다시 그리지 않는다
+  if (_earlyRenderKey !== null && _earlyRenderKey === JSON.stringify(state)) return;
   render();
 }
 
@@ -1007,6 +1125,9 @@ function render() {
     app.innerHTML = '<div class="setup"><h1>📖 성경 통독</h1><p class="lead">불러오는 중...</p></div>';
     return;
   }
+
+  // 본문 화면이 아니면(로그인·처음 설정·목록·설정 등) 기다릴 본문이 없으니 글꼴을 바로 켠다
+  if (volatile.needsLogin || !isSetUp() || (state.view && state.view !== 'main')) enableWebFont();
 
   // 클라우드 동기화 등으로 같은 화면을 다시 그릴 때는 읽던 위치를 유지한다.
   const pageKey = currentPageKey();
@@ -1111,6 +1232,56 @@ function render() {
   bindMain();
   if (samePage) window.scrollTo(0, prevScrollY);
   else window.scrollTo(0, 0);
+  saveBootHint();
+  schedulePrefetchNeighbors();
+  // 본문이 보였거나(또는 본문이 없는 날) 받지 못한 경우에 글꼴을 켠다. 받는 중이면 다 받은 뒤 다시 그릴 때 켠다.
+  if (!document.querySelector('#app .boot-spinner')) enableWebFont();
+}
+
+// 다음에 앱을 열 때 index.html의 시작 스크립트가 바로 받을 수 있게, 오늘·내일 볼 책 파일을 적어 둔다.
+const BOOT_HINT_KEY = 'bible180_boot_hint_v1';
+function localISO(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function saveBootHint() {
+  try {
+    const today = calcCurrentDay();
+    if (today == null) return;
+    const view = sortVersions(normalizeBibleView(state.bibleView));
+    const filesOf = n => {
+      const entry = n >= 1 && n <= TOTAL_DAYS ? getDay(n) : null;
+      if (!entry || !entry.r) return [];
+      const out = [];
+      for (const v of versionsNeeded(view)) for (const b of rangeBooks(entry.r)) { const f = bookFile(v, b); if (f) out.push(f); }
+      return out;
+    };
+    const now = new Date(), next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    const hint = JSON.stringify({ [localISO(now)]: filesOf(today), [localISO(next)]: filesOf(today + 1) });
+    if (localStorage.getItem(BOOT_HINT_KEY) !== hint) localStorage.setItem(BOOT_HINT_KEY, hint);
+  } catch (e) {}
+}
+
+// 웹 글꼴(Pretendard)은 첫 화면이 보인 뒤에 켠다 — index.html의 #webfont 참고
+let _webFontOn = false;
+function enableWebFont() {
+  if (_webFontOn) return;
+  _webFontOn = true;
+  const l = document.getElementById('webfont');
+  if (l) l.media = 'all';
+}
+
+// 본문 화면이 뜬 뒤 한가할 때 앞뒤 날의 책을 미리 받아 둔다 → 이전/다음 날로 넘길 때 기다리지 않는다.
+// 데이터 절약 모드에서는 하지 않는다.
+let _prefetchTimer = null;
+function schedulePrefetchNeighbors() {
+  clearTimeout(_prefetchTimer);
+  if (navigator.connection && navigator.connection.saveData) return;
+  _prefetchTimer = setTimeout(() => {
+    const d = _mainDay;
+    if (!d) return;
+    prefetchDay(d + 1);
+    prefetchDay(d - 1);
+  }, 2500);
 }
 
 // === 헤더 ===
@@ -1921,6 +2092,10 @@ function copyDay() {
     fallbackCopy(`[성경 통독 Day ${d}] ${entry.l}\n${entry.s || ''}`, '안내문을 복사했어요.');
     return;
   }
+  if (!areBooksLoaded(sortVersions(normalizeBibleView(state.bibleView)), rangeBooks(entry.r))) {
+    toast('본문을 불러오는 중이에요. 잠시 후 다시 눌러주세요.');
+    return;
+  }
   const header = `[성경 통독 Day ${d}] ${entry.l}`;
   const body = rangesToText(entry.r);
   const text = `${header}\n\n${body}`;
@@ -2598,6 +2773,7 @@ function bindSettings() {
     state.view = 'main';
     volatile.groupData = null;
     volatile.members = [];
+    clearGroupCache();
     saveState();
     // 클라우드 프로필에서도 조 정보 제거 (다른 기기·재실행 시 복원 방지)
     if (volatile.userId && isGoogleLinked()) Groups.saveProfile(volatile.userId, { activeMode: null, groupRef: null });
@@ -2651,6 +2827,7 @@ function bindSettings() {
       saveState();
       volatile.groupData = null;
       volatile.members = [];
+      clearGroupCache();
       location.reload();
     } catch (e) {
       alert('로그아웃 실패: ' + (e.message || e));
@@ -2684,6 +2861,7 @@ function bindSettings() {
     ensureProfileSub(); // 초기화 저장(로컬 반영) 뒤 다시 구독 — 다른 기기의 암송·형광펜 변경을 계속 받도록
     volatile.groupData = null;
     volatile.members = [];
+    clearGroupCache();
     render();
   };
   bindModeToggle();

@@ -34,7 +34,7 @@ async function runDevice(d) {
   await routeMocks(ctx);
   const page = await ctx.newPage();
   const bibleReqs = [];
-  page.on('request', rq => { const m = rq.url().match(/\/(bible\/\w+\.js|bible-data\.js)/); if (m) bibleReqs.push(m[1]); });
+  page.on('request', rq => { const m = rq.url().match(/\/(bible\/[\w/]+\.js|bible-data\.js)/); if (m) bibleReqs.push(m[1]); });
   page.on('pageerror', e => R.errors.push('pageerror: ' + e.message + ' @after: ' + (R.steps[R.steps.length - 1] || '').slice(0, 40)));
   page.on('dialog', async dl => { R.steps.push(`  dialog(${dl.type()}): ${dl.message().slice(0, 50).replace(/\n/g, ' ')}`); await dl.accept(); });
 
@@ -62,15 +62,20 @@ async function runDevice(d) {
     await shot('01-plan');
     return `${Date.now() - t}ms`;
   });
-  await step('첫 로드 시 받은 성경 데이터는 GAE만', async () => {
+  await step('첫 로드 시 성경 전체를 받지 않음 (meta만)', async () => {
     const got = [...new Set(bibleReqs)];
-    if (got.join() !== 'bible/GAE.js') throw new Error(got.join(','));
+    if (got.join() !== 'bible/meta.js') throw new Error(got.join(','));
   });
   await step('180일 → 혼자 → 시작', async () => {
     await tap('#plan180'); await tap('#modeSolo'); await page.waitForSelector('#startBtn');
     await page.fill('#startDate', START); await page.fill('#groupName', '테스트 통독'); await tap('#startBtn');
-    await page.waitForSelector('.passage-card', { timeout: 15000 }); await shot('03-main');
+    await page.waitForSelector('.passage-card .verse', { timeout: 15000 }); await shot('03-main');
     return await page.$eval('.day-num', e => e.textContent);
+  });
+  await step('본문은 오늘 볼 책(개역개정)만 받음', async () => {
+    const got = [...new Set(bibleReqs)].filter(x => x !== 'bible/meta.js');
+    if (!got.length || got.length > 3 || !got.every(x => /^bible\/GAE\/\d\d\.js$/.test(x))) throw new Error(got.join(','));
+    return got.join(',');
   });
   R.audits.push(await audit(page, '메인'));
   await step('읽음 체크 → 버튼 즉시 갱신', async () => {
@@ -83,7 +88,11 @@ async function runDevice(d) {
     if (await page.evaluate(() => !!state.readDays[getViewDay()])) throw new Error('되살아남');
   });
   await step('사도행전 24장 26절 모두 표시(Day 162)', async () => {
-    const r = await page.evaluate(() => { state.viewDay = 162; render(); const n = document.querySelectorAll('.verse[data-ref^="행24:"]').length; state.viewDay = null; render(); return n; });
+    await page.evaluate(() => { state.viewDay = 162; render(); });
+    await page.waitForSelector('.verse[data-ref^="행24:"]', { timeout: 15000 }); // 사도행전 책 파일을 받은 뒤 그려진다
+    const r = await page.evaluate(() => document.querySelectorAll('.verse[data-ref^="행24:"]').length);
+    await page.evaluate(() => { state.viewDay = null; render(); });
+    await page.waitForSelector('.passage-card .verse', { timeout: 15000 });
     if (r !== 26) throw new Error(`행24 ${r}절`);
   });
   await step('이전/다음 날', async () => {

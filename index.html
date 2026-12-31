@@ -12,8 +12,35 @@
 <meta name="apple-mobile-web-app-title" content="성경통독">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <!-- Pretendard: 화면에 쓰인 글자 묶음만 받는 동적 서브셋. 비동기 로드(첫 화면 표시를 막지 않음), 로드 전엔 시스템 글꼴 -->
+<link rel="preconnect" href="https://www.gstatic.com" crossorigin>
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard-dynamic-subset.min.css" media="print" onload="this.media='all'">
+<link rel="stylesheet" id="webfont" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard-dynamic-subset.min.css" media="print">
+<script>
+// 1) 지난번에 적어 둔 "오늘 볼 책 파일"을 다른 스크립트보다 먼저 받기 시작한다 (app.js의 saveBootHint가 적는다).
+//    책 파일은 혼자서 동작한다(window.BIBLES에 절을 합치고 window.BIBLE_LOADED에 표시).
+// 2) 웹 글꼴은 본문이 보인 뒤에 켠다(app.js의 enableWebFont). 글꼴 조각 수십 개가 본문과 망을 다투지 않게.
+//    app.js가 끝내 실행되지 못해도 8초 뒤에는 켠다.
+(function () {
+  setTimeout(function () { var l = document.getElementById('webfont'); if (l) l.media = 'all'; }, 8000);
+  try {
+    var h = JSON.parse(localStorage.getItem('bible180_boot_hint_v1') || 'null');
+    if (!h) return;
+    var d = new Date();
+    var key = d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+    var boot = window.__bookBoot = {};
+    (h[key] || []).slice(0, 6).forEach(function (src) {
+      if (!/^bible\/[A-Z]+\/\d\d\.js$/.test(src)) return;
+      var s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.fetchPriority = 'high'; // 비동기 스크립트는 기본 우선순위가 낮아 다른 스크립트 뒤로 밀린다
+      s.addEventListener('error', function () { s.setAttribute('data-failed', '1'); });
+      boot[src] = s;
+      document.head.appendChild(s);
+    });
+  } catch (e) {}
+})();
+</script>
 <style>
 :root{
   --bg:#faf8f3;
@@ -217,6 +244,11 @@ header h1{font-size:1.15rem;margin:0;font-weight:700;letter-spacing:-.5px}
 }
 .bible-toggle.chip button:not(.active):hover{border-color:var(--accent);color:var(--accent)}
 .bible-toggle-hint{font-size:.82rem;color:var(--muted);margin:0 0 12px 2px}
+/* 본문(책 파일)을 받는 중·받지 못했을 때 */
+.passage-wait{text-align:center;padding:28px 12px;color:var(--muted);font-size:1rem;min-height:40vh}
+.passage-wait .boot-spinner{margin:8px auto 14px}
+.passage-wait .primary{margin-top:14px;width:auto;padding:12px 28px}
+.link-btn{background:none;border:0;padding:6px 4px;color:var(--accent);font:inherit;font-weight:600;text-decoration:underline;cursor:pointer}
 
 /* Subtitles */
 .subtitle{
@@ -642,12 +674,11 @@ input:focus,textarea:focus{outline:none;border-color:var(--accent) !important;bo
 </head>
 <body>
   <div id="app">
-    <!-- 성경 데이터(약 6MB)를 받는 동안 보이는 화면. app.js의 첫 render()가 교체한다. -->
+    <!-- 스크립트를 받는 동안 보이는 화면. app.js의 첫 render()가 교체한다. -->
     <div class="setup boot">
       <h1>📖 성경 통독</h1>
       <div class="boot-spinner" aria-hidden="true"></div>
       <p class="lead">말씀을 불러오는 중이에요…</p>
-      <p class="hint">처음 열 때는 성경 본문을 내려받느라 시간이 조금 걸려요.<br>와이파이에서 더 빨라요.</p>
     </div>
   </div>
   <div id="hl-toolbar" role="toolbar" aria-label="형광펜과 메모">
@@ -683,7 +714,7 @@ input:focus,textarea:focus{outline:none;border-color:var(--accent) !important;bo
   <script src="drama-bible.js"></script>
   <script src="schedule-data.js"></script>
   <script src="schedule-data-365.js"></script>
-  <script src="bible/GAE.js"></script>
+  <script src="bible/meta.js"></script>
   <script src="app.js"></script>
   <script src="memorize.js"></script>
 </body>

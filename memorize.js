@@ -23,8 +23,9 @@ function memoCard(key) {
   return c[key] || (c[key] = { mode: 'read', chunk: 0, revealed: 0, chunked: false });
 }
 function memoText(v) {
-  const g = bibleDict('GAE');
-  return v.keys.map(k => (g[k] || '').trim()).join(' ');
+  // 암송 구절 본문은 bible/meta.js(생성물)의 MEMO_TEXT에 따로 있다. 책 파일을 받았으면 그것도 쓴다.
+  const t = window.MEMO_TEXT || {}, g = bibleDict('GAE');
+  return v.keys.map(k => (t[k] || g[k] || '').trim()).join(' ');
 }
 function memoStartDate() {
   const d = state.mode === 'group' ? (volatile.groupData && volatile.groupData.memoStart) : state.memoStartSolo;
