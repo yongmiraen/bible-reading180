@@ -6,7 +6,7 @@
 >
 > **2026-12 아침·저녁 알림 기능**: 알림 구독 문서 `pushSubs/{subId}` 블록이 추가되었습니다. **알림 기능이 들어간 앱을 배포하기 전에 아래 규칙을 먼저 게시**하세요. 먼저 게시하지 않으면 알림 켜기(구독 저장)가 거부됩니다.
 > - 기기(브라우저)마다 문서 1개이고, 문서 ID는 구독 주소(endpoint)의 SHA-256 값(16진 소문자 64자)입니다.
-> - Google로 로그인한 계정만 만들고 고칠 수 있습니다(익명·다른 로그인 방식 불가). 앱이 쓸 수 있는 필드는 `uid`, `mode`, `groupId`, `endpoint`, `keys`, `updatedAt`, `amHour`, `pmHour`뿐이고, 보냄 표시(`lastSentAm`, `lastSentPm`)는 보내는 스크립트(GitHub 예약 실행, 관리자 권한)만 씁니다.
+> - Google로 로그인한 계정만 만들고 고칠 수 있습니다(익명·다른 로그인 방식 불가). 앱이 쓸 수 있는 필드는 `uid`, `mode`, `groupId`, `endpoint`, `keys`, `updatedAt`, `amHour`, `pmHour`뿐이고, 보냄 표시(`lastSentAm`, `lastSentPm`)와 보내는 중 표시(`sendingAm`, `sendingPm`)는 보내는 스크립트(GitHub 예약 실행, 관리자 권한)만 씁니다.
 > - 고치기와 지우기는 문서의 `uid`가 본인일 때만 됩니다(다른 계정의 구독을 가져올 수 없음). 같은 기기에서 계정을 바꾸면 전 계정이 로그아웃할 때 문서를 지우고, 남아 있으면 앱이 구독을 새로 받아 새 문서를 만듭니다. 읽기는 앱에서 모두 불가입니다.
 
 > - 2027-01 알림 시각 고르기: `amHour`(5~11)·`pmHour`(17~22)는 정수이거나 `null`(그 시간대는 받지 않음)이어야 합니다. 이 규칙이 게시되기 전에는 앱에서 알림을 켜도 "알림 연결을 마치지 못했어요"가 나옵니다(이 안내의 대표적인 원인이지만, 인터넷 끊김 등 다른 저장 실패에도 같은 안내가 나옵니다).
@@ -74,7 +74,8 @@ service cloud.firestore {
     }
 
     // 아침·저녁 알림 구독 — 기기(브라우저)마다 문서 1개. 문서 ID = endpoint의 SHA-256(16진 소문자 64자)
-    // Google로 로그인한 계정만 쓸 수 있다. lastSentAm·lastSentPm은 보내는 스크립트(관리자 권한)만 쓴다.
+    // Google로 로그인한 계정만 쓸 수 있다. lastSentAm·lastSentPm(보냄 표시)과 sendingAm·sendingPm(보내는 중 표시)은
+    // 보내는 스크립트(관리자 권한)만 쓴다. 스크립트가 쓰는 pushLeases 컬렉션은 규칙이 없어 앱에서는 읽고 쓸 수 없다.
     function validPushSub(subId) {
       let d = request.resource.data;
       return signedIn()
@@ -114,7 +115,7 @@ service cloud.firestore {
 
       // 본인 문서만 고칠 수 있다. 같은 기기에서 계정을 바꾼 경우: 전 계정이 로그아웃할 때 문서를 지우고,
       // 지우지 못해 남아 있으면 앱이 구독을 새로 받아 새 문서를 만든다(push.js).
-      // 앱 몫의 필드만 바꿀 수 있어서 스크립트가 쓴 보냄 표시(lastSentAm·lastSentPm)는 그대로 남는다 (앱은 merge로 쓴다).
+      // 앱 몫의 필드만 바꿀 수 있어서 스크립트가 쓴 표시(lastSentAm·lastSentPm·sendingAm·sendingPm)는 그대로 남는다 (앱은 merge로 쓴다).
       allow update: if validPushSub(subId)
         && resource.data.uid == request.auth.uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'mode', 'groupId', 'endpoint', 'keys', 'updatedAt', 'amHour', 'pmHour']);

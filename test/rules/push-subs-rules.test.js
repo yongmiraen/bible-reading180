@@ -132,6 +132,22 @@ test('pushSubs: 본인 문서 mode·groupId 다시 쓰기 허용, 보냄 표시�
   assert.strictEqual(after.mode, 'group');
   assert.strictEqual(after.lastSentAm, '2026-12-31');
 });
+test('pushSubs: 스크립트의 "보내는 중" 표시가 있어도 본인 필드는 고칠 수 있고, 그 표시는 앱이 바꿀 수 없다', async () => {
+  const claim = { date: '2026-12-31', until: 1 };
+  await seed({ uid: ME, sendingAm: claim, sendingPm: null });
+  const db = google(ME);
+  await assertSucceeds(setDoc(subRef(db), subData(ME, { amHour: 9 }), { merge: true }));
+  assert.deepStrictEqual((await readRaw()).sendingAm, claim);
+  await assertFails(setDoc(subRef(db), subData(ME, { sendingAm: null }), { merge: true }));
+  await assertFails(updateDoc(subRef(db), { sendingPm: { date: '2026-12-31', until: 9e15 }, updatedAt: serverTimestamp() }));
+});
+test('pushLeases(정각 표식): 앱에서는 읽을 수도 쓸 수도 없다', async () => {
+  await env.withSecurityRulesDisabled(ctx => setDoc(doc(ctx.firestore(), 'pushLeases', '2026-12-31T07'), { createdAt: 'x' }));
+  const db = google(ME);
+  await assertFails(getDoc(doc(db, 'pushLeases', '2026-12-31T07')));
+  await assertFails(setDoc(doc(db, 'pushLeases', '2026-12-31T08'), { createdAt: 'x' }));
+  await assertFails(deleteDoc(doc(db, 'pushLeases', '2026-12-31T07')));
+});
 test('pushSubs: 다른 계정 소유 문서는 가져올 수 없다 (전체를 다시 써도, uid만 바꿔도)', async () => {
   await seed({ uid: OTHER, lastSentAm: '2026-12-31' });
   await assertFails(setDoc(subRef(google(ME)), subData(ME), { merge: true }));

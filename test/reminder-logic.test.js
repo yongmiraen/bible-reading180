@@ -246,29 +246,30 @@ test('알림 시각: 없으면 기본(아침 7시·저녁 21시), null이면 받
   assert.strictEqual(R.slotHour({}, 'noon'), null);
 });
 
-test('지금 보낼 시간대: 정한 시각 15분 전부터 3시간 뒤까지', () => {
+test('지금 보낼 시간대: 정한 시각 정각부터 3시간 뒤까지 (정각 전에는 보내지 않는다)', () => {
   const sub = {}; // 기본 7시·21시
-  assert.strictEqual(R.dueSlot(sub, kst('06:44')), null);
-  assert.strictEqual(R.dueSlot(sub, kst('06:45')), 'am');
-  assert.strictEqual(R.dueSlot(sub, kst('06:50')), 'am'); // 정시 10분 전에 도는 예약 실행
+  assert.strictEqual(R.dueSlot(sub, kst('06:45')), null);
+  assert.strictEqual(R.dueSlot(sub, kst('06:59')), null);
+  assert.strictEqual(R.dueSlot(sub, kst('07:00')), 'am');
   assert.strictEqual(R.dueSlot(sub, kst('09:59')), 'am'); // 빠진 실행을 뒤의 실행이 챙김
   assert.strictEqual(R.dueSlot(sub, kst('10:00')), null);
-  assert.strictEqual(R.dueSlot(sub, kst('20:44')), null);
-  assert.strictEqual(R.dueSlot(sub, kst('20:50')), 'pm');
+  assert.strictEqual(R.dueSlot(sub, kst('20:59')), null);
+  assert.strictEqual(R.dueSlot(sub, kst('21:00')), 'pm');
   assert.strictEqual(R.dueSlot(sub, kst('23:59')), 'pm');
   assert.strictEqual(R.dueSlot(sub, new Date('2027-01-01T00:10:00+09:00')), null); // 자정을 넘기면 저녁 몫은 끝
 });
 
 test('지금 보낼 시간대: 기기마다 다른 시각, 꺼 둔 시간대는 없음', () => {
   const early = { amHour: 5, pmHour: 17 }, late = { amHour: 11, pmHour: 22 };
-  assert.strictEqual(R.dueSlot(early, kst('04:50')), 'am');
-  assert.strictEqual(R.dueSlot(late, kst('04:50')), null);
-  assert.strictEqual(R.dueSlot(late, kst('10:50')), 'am');
+  assert.strictEqual(R.dueSlot(early, kst('04:59')), null);
+  assert.strictEqual(R.dueSlot(early, kst('05:00')), 'am');
+  assert.strictEqual(R.dueSlot(late, kst('05:00')), null);
+  assert.strictEqual(R.dueSlot(late, kst('11:00')), 'am');
   assert.strictEqual(R.dueSlot(late, kst('13:50')), 'am');
   assert.strictEqual(R.dueSlot(late, kst('14:00')), null);
-  assert.strictEqual(R.dueSlot(early, kst('16:50')), 'pm');
-  assert.strictEqual(R.dueSlot(late, kst('16:50')), null);
-  assert.strictEqual(R.dueSlot(late, kst('21:50')), 'pm');
+  assert.strictEqual(R.dueSlot(early, kst('17:00')), 'pm');
+  assert.strictEqual(R.dueSlot(late, kst('17:00')), null);
+  assert.strictEqual(R.dueSlot(late, kst('22:00')), 'pm');
   assert.strictEqual(R.dueSlot({ amHour: null }, kst('07:00')), null);
   assert.strictEqual(R.dueSlot({ pmHour: null }, kst('21:00')), null);
   assert.strictEqual(R.dueSlot({ amHour: null }, kst('21:00')), 'pm');
@@ -280,11 +281,48 @@ test('지금 보낼 시간대: 기기마다 다른 시각, 꺼 둔 시간대는 
   }
 });
 
-test('예약 실행 시각(매시 20분·50분)이 고를 수 있는 모든 시각을 15분 전~정시 사이에 한 번은 지난다', () => {
-  for (const slot of ['am', 'pm']) for (let h = R.HOURS[slot].min; h <= R.HOURS[slot].max; h++) {
-    const hh = String(h - 1).padStart(2, '0');
-    assert.strictEqual(R.dueSlot({ [slot + 'Hour']: h }, kst(`${hh}:50`)), slot, `${h}시`);
-    assert.strictEqual(R.dueSlot({ [slot + 'Hour']: h }, kst(`${hh}:20`)), null, `${h}시: 40분 전에는 아직 아님`);
-    assert.strictEqual(R.dueSlot({ [slot + 'Hour']: h }, kst(`${String(h).padStart(2, '0')}:20`)), slot, `${h}시: 20분 뒤 실행이 챙김`);
+test('다음 정각: 한국의 정각은 UTC의 정각과 같다', () => {
+  assert.strictEqual(R.nextHour(new Date('2026-12-31T06:37:12+09:00')).toISOString(), '2026-12-30T22:00:00.000Z'); // 07:00
+  assert.strictEqual(R.nextHour(kst('07:00')).toISOString(), '2026-12-30T23:00:00.000Z');                          // 정각이면 그다음 정각
+});
+
+test('기다릴 정각: 그 시각을 고른 기기가 있고 아직 안 보냈고, 정각이 가까울 때만', () => {
+  const at = (subs, hhmm, lead = 30) => { const b = R.nextBoundary(subs, kst(hhmm), lead); return b && `${b.slot}${b.hour}`; };
+  assert.strictEqual(at([{}], '06:35'), 'am7');
+  assert.strictEqual(R.nextBoundary([{}], kst('06:35'), 30).at.toISOString(), '2026-12-30T22:00:00.000Z');
+  assert.strictEqual(at([{}], '06:30'), 'am7');                      // 딱 30분 전
+  assert.strictEqual(at([{}], '06:29'), null);                       // 아직 멀다
+  assert.strictEqual(at([{ amHour: 9 }], '06:40'), null);            // 7시를 고른 기기가 없다
+  assert.strictEqual(at([{ amHour: 9 }, { amHour: 7 }], '06:40'), 'am7');
+  assert.strictEqual(at([{ lastSentAm: '2026-12-31' }], '06:40'), null);   // 오늘 아침은 이미 보냄(손으로 돌린 경우)
+  assert.strictEqual(at([{ lastSentAm: '2026-12-30' }], '06:40'), 'am7');  // 어제 보낸 표시는 상관없다
+  assert.strictEqual(at([{ amHour: null }], '06:40'), null);         // 아침을 꺼 둠
+  assert.strictEqual(at([{}], '20:45'), 'pm21');
+  assert.strictEqual(at([{ pmHour: 22 }], '21:50'), 'pm22');
+  assert.strictEqual(at([{}], '11:40'), null);                       // 12시는 고를 수 없는 시각
+  assert.strictEqual(at([{}], '06:40', 0), null);                    // 기다리지 않는 설정
+  assert.strictEqual(at([], '06:40'), null);
+});
+
+test('알림 시간대: 가장 이른 시각의 조금 전부터 가장 늦은 시각의 3시간 뒤(자정)까지', () => {
+  const open = (hhmm, lead = 30) => R.windowOpen(kst(hhmm), lead);
+  assert.deepStrictEqual(['04:29', '04:30', '07:00', '13:59', '14:00', '16:29', '16:30', '23:59'].map(t => open(t)),
+    [false, true, true, true, false, false, true, true]);
+  assert.strictEqual(R.windowOpen(new Date('2027-01-01T00:00:00+09:00'), 30), false);
+  assert.strictEqual(open('04:59', 0), false);
+  assert.strictEqual(open('05:00', 0), true);
+});
+
+test('예약이 20분마다 돌면, 얼마나 밀려 오든 고를 수 있는 모든 정각의 30분 전~정각 사이에 한 번은 걸린다', () => {
+  for (let shift = 0; shift < 20; shift++) {   // 예약이 일정하게 밀려 오는 정도(분)
+    for (const slot of ['am', 'pm']) for (let h = R.HOURS[slot].min; h <= R.HOURS[slot].max; h++) {
+      let hit = false;
+      for (let m = shift; m < 1440; m += 20) {
+        const t = new Date(Date.parse('2026-12-31T00:00:00+09:00') + m * 60000);
+        const b = R.nextBoundary([{ [slot + 'Hour']: h }], t, 30);
+        if (b && b.hour === h) hit = true;
+      }
+      assert.ok(hit, `${h}시, ${shift}분 밀림`);
+    }
   }
 });

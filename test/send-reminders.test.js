@@ -28,8 +28,9 @@ const hash = s => crypto.createHash('sha256').update(s).digest('hex');
 const fcm = name => `https://fcm.googleapis.com/fcm/send/${name}-ENDPOINT-SECRET`;
 
 // firebase-admin Firestore 중 스크립트가 쓰는 부분만 흉내 낸다
-function fakeDb(initial, { failRead } = {}) {
+function fakeDb(initial, { failRead, failWrite } = {}) {
   const docs = new Map(Object.entries(initial).map(([p, d]) => [p, structuredClone(d)]));
+  let txChain = Promise.resolve();
   const ops = { reads: [], updates: [], deletes: [] };
   return {
     docs, ops,
@@ -41,6 +42,7 @@ function fakeDb(initial, { failRead } = {}) {
     },
     doc(p) {
       return {
+        path: p,
         async get() {
           ops.reads.push(p);
           if (failRead && failRead(p)) throw Object.assign(new Error(`읽기 실패 ${p}`), { code: 14 });
@@ -48,12 +50,38 @@ function fakeDb(initial, { failRead } = {}) {
           return { exists: d !== undefined, data: () => structuredClone(d) };
         },
         async update(patch) {
+          if (failWrite && failWrite(p, patch)) throw Object.assign(new Error(`쓰기 실패 ${p}`), { code: 14 });
           if (!docs.has(p)) throw Object.assign(new Error('NOT_FOUND'), { code: 5 }); // firebase-admin과 같은 코드
           ops.updates.push(p);
           docs.set(p, { ...docs.get(p), ...patch });
         },
+        async create(data) {
+          if (docs.has(p)) throw Object.assign(new Error('ALREADY_EXISTS'), { code: 6 }); // firebase-admin과 같은 코드
+          docs.set(p, structuredClone(data));
+        },
         async delete() { ops.deletes.push(p); docs.delete(p); },
       };
+    },
+    // 한 번에 하나씩 차례로 돈다 (진짜 트랜잭션처럼 "확인하고 쓰기"가 한 묶음이 되게)
+    runTransaction(fn) {
+      const run = async () => {
+        const writes = [];
+        const tx = {
+          get: async ref => { const d = docs.get(ref.path); return { exists: d !== undefined, data: () => structuredClone(d) }; },
+          update: (ref, patch) => { writes.push([ref.path, patch]); },
+        };
+        const out = await fn(tx);
+        for (const [path, patch] of writes) {
+          if (failWrite && failWrite(path, patch)) throw Object.assign(new Error(`쓰기 실패 ${path}`), { code: 14 });
+          if (!docs.has(path)) throw Object.assign(new Error('NOT_FOUND'), { code: 5 });
+          ops.updates.push(path);
+          docs.set(path, { ...docs.get(path), ...patch });
+        }
+        return out;
+      };
+      const p = txChain.then(run, run);
+      txChain = p.catch(() => {});
+      return p;
     },
   };
 }
@@ -116,7 +144,7 @@ test('대상 선정: 남은 일이 있는 기기에만 보내고 보냄 표시�
   assert.deepStrictEqual(a.payload, { title: '오늘의 말씀 · Day 12', body: DATA.schedules['180'][11].l, url: './?from=push', tag: 'reminder', id: `${TODAY}#am` });
   assert.deepStrictEqual(c.payload, { title: '이번 주 암송', body: '「중심되신 그리스도」 2구절 중 1구절 남았어요', url: './?from=push&go=memorize', tag: 'reminder', id: `${TODAY}#am` });
   assert.deepStrictEqual(a.subscription, { endpoint: fcm('uidA'), keys: KEYS });
-  assert.deepStrictEqual(a.options, { TTL: 4 * 3600, urgency: 'normal' });
+  assert.deepStrictEqual(a.options, { TTL: 4 * 3600, urgency: 'high', topic: 'reminder-am' });
   assert.strictEqual(db.docs.get(`pushSubs/${hash(fcm('uidA'))}`).lastSentAm, TODAY);
   assert.strictEqual(db.docs.get(`pushSubs/${hash(fcm('uidC'))}`).lastSentAm, TODAY);
   assert.strictEqual(db.docs.get(`pushSubs/${hash(fcm('uidB'))}`).lastSentAm, undefined);
@@ -149,7 +177,7 @@ test('같은 날 저녁은 다시 보낸다 (보냄 표시는 시간대까지 �
   assert.strictEqual(pm.counts.sent, 2);
   assert.strictEqual(pm.calls.find(c => c.subscription.endpoint === fcm('uidA')).payload.title, '오늘 말씀을 아직 안 읽었어요');
   assert.strictEqual(db.docs.get(`pushSubs/${hash(fcm('uidA'))}`).lastSentPm, TODAY);
-  assert.deepStrictEqual(pm.calls[0].options, { TTL: 3 * 3600 + 600 - 60, urgency: 'normal' }); // 한국 자정 전에 만료
+  assert.deepStrictEqual(pm.calls[0].options, { TTL: 3 * 3600 + 600 - 60, urgency: 'high', topic: 'reminder-pm' }); // 한국 자정 전에 만료
   const next = await run(db, { opts: { now: new Date(AM.getTime() + 86400000) } });
   assert.strictEqual(next.counts.sent, 4); // 다음 날은 Day 13 — 어제(Day 12)만 읽은 기기도 다시 대상
   assert.strictEqual(next.calls.find(c => c.subscription.endpoint === fcm('uidA')).payload.title, '오늘의 말씀 · Day 13');
@@ -347,9 +375,11 @@ test('auto: 기기마다 정한 시각이 된 기기에만 보내고, 지나간 
   };
   const sentTo = r => r.calls.map(c => /send\/(\w+)-/.exec(c.subscription.endpoint)[1]).sort();
   const at = hhmm => new Date(`2026-12-31T${hhmm}:00+09:00`);
+  // 06:50 — 7시 기기는 아직(정각 전에는 보내지 않는다). 5시 기기만 챙긴다(앞의 실행이 빠졌다고 치면 3시간 안)
+  assert.deepStrictEqual(sentTo(await run(mk(), { opts: { now: at('06:50'), slot: 'auto' } })), ['u5']);
   const db = mk();
-  // 06:50 — 7시 기기, 그리고 5시 기기(앞의 실행이 빠졌다고 치면 3시간 안이라 챙김)
-  const r1 = await run(db, { opts: { now: at('06:50'), slot: 'auto' } });
+  // 07:00 — 7시 기기, 그리고 못 받은 5시 기기
+  const r1 = await run(db, { opts: { now: at('07:00'), slot: 'auto' } });
   assert.deepStrictEqual(sentTo(r1), ['u5', 'u7']);
   assert.deepStrictEqual({ notNow: r1.counts.skippedNotNow, targets: r1.counts.targets }, { notNow: 3, targets: 2 });
   assert.strictEqual(r1.calls[0].payload.id, `${TODAY}#am`);
@@ -357,15 +387,15 @@ test('auto: 기기마다 정한 시각이 된 기기에만 보내고, 지나간 
   // 07:20 — 이미 보낸 기기는 건너뜀
   const r2 = await run(db, { opts: { now: at('07:20'), slot: 'auto' } });
   assert.deepStrictEqual({ sent: r2.counts.sent, already: r2.counts.skippedAlreadySent }, { sent: 0, already: 2 });
-  // 08:50 — 9시 기기
-  assert.deepStrictEqual(sentTo(await run(db, { opts: { now: at('08:50'), slot: 'auto' } })), ['u9']);
-  // 17:50 — 저녁 18시 기기 (저녁 문구)
-  const r4 = await run(db, { opts: { now: at('17:50'), slot: 'auto' } });
+  // 09:00 — 9시 기기
+  assert.deepStrictEqual(sentTo(await run(db, { opts: { now: at('09:00'), slot: 'auto' } })), ['u9']);
+  // 18:00 — 저녁 18시 기기 (저녁 문구)
+  const r4 = await run(db, { opts: { now: at('18:00'), slot: 'auto' } });
   assert.deepStrictEqual(sentTo(r4), ['uEve']);
   assert.strictEqual(r4.calls[0].payload.id, `${TODAY}#pm`);
   assert.strictEqual(r4.calls[0].payload.title, '오늘 말씀을 아직 안 읽었어요');
-  // 20:50 — 나머지(기본 21시). 아침을 꺼 둔 uOff도 저녁은 받는다
-  assert.deepStrictEqual(sentTo(await run(db, { opts: { now: at('20:50'), slot: 'auto' } })), ['u5', 'u7', 'u9', 'uOff']);
+  // 21:00 — 나머지(기본 21시). 아침을 꺼 둔 uOff도 저녁은 받는다
+  assert.deepStrictEqual(sentTo(await run(db, { opts: { now: at('21:00'), slot: 'auto' } })), ['u5', 'u7', 'u9', 'uOff']);
   // 03:00 — 아무에게도
   const r6 = await run(mk(), { opts: { now: at('03:00'), slot: 'auto' } });
   assert.deepStrictEqual({ sent: r6.counts.sent, notNow: r6.counts.skippedNotNow, reads: r6.calls.length }, { sent: 0, notNow: 5, reads: 0 });
@@ -384,15 +414,15 @@ test('아침에 보낸 뒤 손으로 저녁을 돌려도, 이어지는 자동 �
   const [p, d] = sub('u7');
   const db = fakeDb({ [p]: d, 'users/u7': soloUser() });
   const at = hhmm => new Date(`2026-12-31T${hhmm}:00+09:00`);
-  assert.strictEqual((await run(db, { opts: { now: at('06:50'), slot: 'auto' } })).counts.sent, 1);
-  assert.strictEqual((await run(db, { opts: { now: at('07:00'), slot: 'pm' } })).counts.sent, 1);   // 확인용 수동 실행
+  assert.strictEqual((await run(db, { opts: { now: at('07:00'), slot: 'auto' } })).counts.sent, 1);
+  assert.strictEqual((await run(db, { opts: { now: at('07:05'), slot: 'pm' } })).counts.sent, 1);   // 확인용 수동 실행
   const again = await run(db, { opts: { now: at('07:20'), slot: 'auto' } });                         // 아직 아침 창 안
   assert.deepStrictEqual({ sent: again.counts.sent, already: again.counts.skippedAlreadySent }, { sent: 0, already: 1 });
   assert.deepStrictEqual({ am: db.docs.get(p).lastSentAm, pm: db.docs.get(p).lastSentPm }, { am: TODAY, pm: TODAY });
   // 저녁 몫은 수동으로 이미 갔으므로 저녁 자동 실행도 건너뛴다
-  assert.strictEqual((await run(db, { opts: { now: at('20:50'), slot: 'auto' } })).counts.sent, 0);
+  assert.strictEqual((await run(db, { opts: { now: at('21:00'), slot: 'auto' } })).counts.sent, 0);
   // 다음 날 아침은 다시 보낸다
-  assert.strictEqual((await run(db, { opts: { now: new Date('2027-01-01T06:50:00+09:00'), slot: 'auto' } })).counts.sent, 1);
+  assert.strictEqual((await run(db, { opts: { now: new Date('2027-01-01T07:00:00+09:00'), slot: 'auto' } })).counts.sent, 1);
 });
 
 test('읽는 사이 자정을 넘겼으면 보내지 않는다 (어제 날짜의 문구가 오늘 도착하지 않게)', async () => {
@@ -447,11 +477,12 @@ test('실제 web-push 라이브러리가 받는 형식으로 요청을 만든다
   // sendNotification 대신 같은 인자를 받는 generateRequestDetails로 바꿔 실제 전송만 뺀다
   const send = S.makeSendPush({ sendNotification: (s, p, o) => Promise.resolve(webpush.generateRequestDetails(s, p, o)) }, vapid);
   const payload = JSON.stringify({ title: '오늘의 말씀 · Day 12', body: '창 20-26장', url: './?from=push', tag: 'reminder' });
-  const details = await send({ endpoint: fcm('uidA'), keys: KEYS }, payload, { TTL: 14400, urgency: 'normal' });
+  const details = await send({ endpoint: fcm('uidA'), keys: KEYS }, payload, { TTL: 14400, urgency: 'high', topic: 'reminder-am' });
   assert.strictEqual(details.method, 'POST');
   assert.strictEqual(details.endpoint, fcm('uidA'));
   assert.strictEqual(details.headers.TTL, 14400);
-  assert.strictEqual(details.headers.Urgency, 'normal');
+  assert.strictEqual(details.headers.Urgency, 'high');      // 절전 중인 휴대폰에도 미루지 않고 전달
+  assert.strictEqual(details.headers.Topic, 'reminder-am'); // 아직 전달되지 않은 같은 시간대의 옛 알림을 바꿔 끼움
   assert.strictEqual(details.headers['Content-Encoding'], 'aes128gcm');
   assert.match(details.headers.Authorization, /^vapid t=.+, k=.+/);
   assert.ok(Buffer.isBuffer(details.body) && details.body.length > payload.length);
@@ -519,15 +550,304 @@ test('보냄 표시: 그사이 지워진 문서는 정상, 그 밖의 쓰기 실
   assert.deepStrictEqual(r1.warnings, []);
   assert.ok(!gone.docs.has(p)); // 되살리지 않는다
   // 쓰기 자체가 실패
-  const broken = fakeDb({ [p]: d, 'users/uidA': soloUser() });
-  const origDoc = broken.doc.bind(broken);
-  broken.doc = path => {
-    const ref = origDoc(path);
-    if (path.startsWith('pushSubs/')) ref.update = async () => { throw Object.assign(new Error('UNAVAILABLE'), { code: 14 }); };
-    return ref;
-  };
+  const broken = fakeDb({ [p]: d, 'users/uidA': soloUser() }, { failWrite: (path, patch) => 'lastSentAm' in patch });
   const r2 = await run(broken);
   assert.deepStrictEqual({ sent: r2.counts.sent, markFailed: r2.counts.markFailed }, { sent: 1, markFailed: 1 });
   assert.strictEqual(r2.warnings.length, 1);
   assert.strictEqual(r2.ok, true);
+});
+
+// ── 기기를 잠깐 맡아 두기 (동시에 도는 실행이 한 기기에 두 번 보내지 않게) ──
+const at31 = hhmm => new Date(`2026-12-31T${hhmm}:00+09:00`);
+
+test('다른 실행이 보내는 중인 기기는 건너뛰고, 맡아 둔 시간이 지났으면 이어받는다', async () => {
+  const [p, d] = sub('u7');
+  const busy = fakeDb({ [p]: { ...d, sendingAm: { date: TODAY, until: Date.now() + 60000 } }, 'users/u7': soloUser() });
+  const r1 = await run(busy, { opts: { now: at31('07:00'), slot: 'auto' } });
+  assert.deepStrictEqual({ sent: r1.counts.sent, busy: r1.counts.skippedBusy, calls: r1.calls.length }, { sent: 0, busy: 1, calls: 0 });
+  assert.strictEqual(busy.docs.get(p).lastSentAm, undefined);
+  // 맡은 실행이 죽은 경우: 시간이 지나면 다음 실행이 보낸다 (그날 알림이 빠지지 않는다)
+  const stale = fakeDb({ [p]: { ...d, sendingAm: { date: TODAY, until: Date.now() - 1 } }, 'users/u7': soloUser() });
+  const r2 = await run(stale, { opts: { now: at31('07:20'), slot: 'auto' } });
+  assert.strictEqual(r2.counts.sent, 1);
+  assert.deepStrictEqual({ sent: stale.docs.get(p).lastSentAm, claim: stale.docs.get(p).sendingAm }, { sent: TODAY, claim: null });
+  // 어제 맡아 둔 표시는 상관없다
+  const old = fakeDb({ [p]: { ...d, sendingAm: { date: '2026-12-30', until: Date.now() + 60000 } }, 'users/u7': soloUser() });
+  assert.strictEqual((await run(old, { opts: { now: at31('07:00'), slot: 'auto' } })).counts.sent, 1);
+});
+
+test('두 실행이 동시에 돌아도 한 기기에는 한 번만 보낸다', async () => {
+  const w = {};
+  for (const uid of ['a1', 'a2', 'a3']) { const [p, d] = sub(uid); w[p] = d; w[`users/${uid}`] = soloUser(); }
+  const db = fakeDb(w);
+  const send = fakeSend();
+  const opts = { now: at31('07:00'), slot: 'auto' };
+  const [x, y] = await Promise.all([run(db, { send, opts }), run(db, { send, opts })]);
+  assert.strictEqual(send.calls.length, 3);
+  assert.strictEqual(x.counts.sent + y.counts.sent, 3);
+  assert.strictEqual(new Set(send.calls.map(c => c.subscription.endpoint)).size, 3);
+});
+
+test('보내지 못하면 맡아 둔 것을 풀고 보냄 표시는 쓰지 않는다 → 다음 실행이 다시 보낸다', async () => {
+  const [p, d] = sub('u7');
+  const db = fakeDb({ [p]: d, 'users/u7': soloUser() });
+  const failing = { calls: [], sendPush: async () => { throw Object.assign(new Error('x'), { statusCode: 503 }); } };
+  const r1 = await run(db, { send: failing, opts: { now: at31('07:00'), slot: 'auto' } });
+  assert.deepStrictEqual({ sent: r1.counts.sent, failed: r1.counts.failed, ok: r1.ok }, { sent: 0, failed: 1, ok: false });
+  assert.deepStrictEqual({ sent: db.docs.get(p).lastSentAm, claim: db.docs.get(p).sendingAm }, { sent: undefined, claim: null });
+  const r2 = await run(db, { opts: { now: at31('07:20'), slot: 'auto' } });
+  assert.strictEqual(r2.counts.sent, 1);
+  assert.ok(r2.lines.some(l => l === '가장 늦게 간 알림: 정한 시각보다 20분 늦음'));
+});
+
+test('준비한 뒤 보내기 전에 알림을 끄거나 시각을 바꾸면 보내지 않는다', async () => {
+  const mk = () => { const [p, d] = sub('u7'); return { p, db: fakeDb({ [p]: d, 'users/u7': soloUser() }) }; };
+  const prep = async (db, send) => S.runReminders({ db, sendPush: send.sendPush, now: at31('07:00'), slot: 'auto', dryRun: false, data: DATA, prepareOnly: true });
+  // 시각을 9시로 바꿈
+  const a = mk(), sa = fakeSend();
+  const pa = await prep(a.db, sa);
+  assert.strictEqual(pa.counts.targets, 1);
+  a.db.docs.set(a.p, { ...a.db.docs.get(a.p), amHour: 9 });
+  const ra = await pa.deliver();
+  assert.deepStrictEqual({ sent: ra.counts.sent, gone: ra.counts.skippedGone, calls: sa.calls.length }, { sent: 0, gone: 1, calls: 0 });
+  assert.strictEqual(a.db.docs.get(a.p).sendingAm, undefined);
+  // 알림을 끔(문서 삭제)
+  const b = mk(), sb = fakeSend();
+  const pb = await prep(b.db, sb);
+  b.db.docs.delete(b.p);
+  const rb = await pb.deliver();
+  assert.deepStrictEqual({ sent: rb.counts.sent, gone: rb.counts.skippedGone, calls: sb.calls.length }, { sent: 0, gone: 1, calls: 0 });
+  assert.ok(!b.db.docs.has(b.p)); // 되살리지 않는다
+  // 같은 기기에 다른 계정이 로그인함
+  const c = mk(), sc = fakeSend();
+  const pc = await prep(c.db, sc);
+  c.db.docs.set(c.p, { ...c.db.docs.get(c.p), uid: 'someoneElse' });
+  assert.strictEqual((await pc.deliver()).counts.skippedGone, 1);
+  assert.strictEqual(sc.calls.length, 0);
+});
+
+test('맡아 두는 쓰기가 실패하면 보내지 않고 실패로 센다', async () => {
+  const [p, d] = sub('u7');
+  const db = fakeDb({ [p]: d, 'users/u7': soloUser() }, { failWrite: (path, patch) => 'sendingAm' in patch && patch.sendingAm });
+  const r = await run(db, { opts: { now: at31('07:00'), slot: 'auto' } });
+  assert.deepStrictEqual({ sent: r.counts.sent, failed: r.counts.failed, calls: r.calls.length, ok: r.ok }, { sent: 0, failed: 1, calls: 0, ok: false });
+  assert.ok(r.lines.some(l => l === '실패 상태 코드: 표시×1'));
+});
+
+test('유효 시간: 늦게 챙겨 보낸 알림도 정한 시각 + 4시간을 넘겨 도착하지 않는다', async () => {
+  const [p, d] = sub('u7');
+  const ttlAt = async hhmm => (await run(fakeDb({ [p]: d, 'users/u7': soloUser() }), { opts: { now: at31(hhmm), slot: 'auto' } })).calls[0].options.TTL;
+  assert.strictEqual(await ttlAt('07:00'), 4 * 3600);
+  assert.strictEqual(await ttlAt('09:30'), 1.5 * 3600);   // 7시 + 4시간 = 11시까지
+  assert.strictEqual(S.ttlSeconds(at31('21:00'), 21), 3 * 3600 - 60); // 저녁은 자정이 먼저
+  assert.strictEqual(S.ttlSeconds(at31('09:30')), 4 * 3600);          // 시각을 모르면(손으로 돌린 am·pm) 자정까지만 본다
+});
+
+// ── 정각에 맞춰 보내기 (runOnTheHour) ── 시계와 잠자기를 가짜로 바꿔 끼운다
+function hourRun(db, start, over = {}) {
+  let t = Date.parse(start);
+  if (over.clockHook) over.clockHook({ add: ms => { t += ms; } }); // 테스트가 "시간이 흘렀다"를 흉내 낼 때
+  const sleeps = [], lines = [];
+  const send = over.send || fakeSend();
+  const sentAt = [];
+  const sendPush = async (...a) => { sentAt.push(new Date(t).toISOString()); return send.sendPush(...a); };
+  const p = S.runOnTheHour({
+    db, sendPush, dryRun: false, data: DATA, log: l => lines.push(l),
+    nowFn: () => new Date(t), sleep: async ms => { sleeps.push(ms); t += ms; },
+    ...over.opts,
+  });
+  return p.then(r => ({ ...r, lines, sleeps, sentAt, calls: send.calls, now: () => new Date(t) }));
+}
+const K = hms => `2026-12-31T${hms}+09:00`;
+const oneSub = (uid, over) => { const [p, d] = sub(uid, over); return { [p]: d, [`users/${uid}`]: soloUser() }; };
+
+test('정각 전에 시작한 실행은 정각까지 기다렸다가, 정각이 되는 순간 보낸다', async () => {
+  const db = fakeDb(oneSub('u7'));
+  const r = await hourRun(db, K('06:40:00'));
+  assert.strictEqual(r.calls.length, 1);
+  assert.deepStrictEqual(r.sentAt, ['2026-12-30T22:00:00.000Z']);      // 한국 07:00:00 정각
+  assert.strictEqual(r.firstSendLagMs, 0);
+  assert.strictEqual(r.sleeps.reduce((a, b) => a + b, 0), 20 * 60000); // 20분 기다림
+  assert.ok(Math.max(...r.sleeps) <= 30000);                          // 한 번에 길게 자지 않는다
+  assert.ok(r.lines.some(l => l === '다음 정각 07:00에 맞춰 보내려고 약 20분 기다립니다.'));
+  assert.ok(r.lines.some(l => l === '정각 07:00 기준: 첫 알림 0.0초 뒤, 마지막 알림 0.0초 뒤에 보냄'));
+  assert.ok(db.docs.has('pushLeases/2026-12-31T07'));
+  assert.strictEqual(db.docs.get(Object.keys(oneSub('u7'))[0]).lastSentAm, TODAY);
+  assert.strictEqual(r.ok, true);
+});
+
+test('같은 정각을 이미 다른 실행이 맡았으면 기다리지 않고 마친다 (보내지도 않는다)', async () => {
+  const db = fakeDb({ ...oneSub('u7'), 'pushLeases/2026-12-31T07': { createdAt: 'x' } });
+  const r = await hourRun(db, K('06:50:00'));
+  assert.deepStrictEqual({ calls: r.calls.length, sleeps: r.sleeps.length }, { calls: 0, sleeps: 0 });
+  assert.ok(r.lines.some(l => l === '다음 정각 07:00은 다른 실행이 맡고 있어 여기서 마칩니다.'));
+});
+
+test('정각이 멀거나(30분 넘게) 그 시각을 고른 기기가 없으면 기다리지 않는다', async () => {
+  const far = await hourRun(fakeDb(oneSub('u7')), K('06:20:00'));
+  assert.deepStrictEqual({ calls: far.calls.length, sleeps: far.sleeps.length }, { calls: 0, sleeps: 0 });
+  const nobody = fakeDb(oneSub('u9', { amHour: 9 }));
+  const r = await hourRun(nobody, K('06:40:00'));
+  assert.deepStrictEqual({ calls: r.calls.length, sleeps: r.sleeps.length }, { calls: 0, sleeps: 0 });
+  assert.ok(![...nobody.docs.keys()].some(k => k.startsWith('pushLeases/')));
+});
+
+test('정각을 지나서 시작한 실행은 못 받은 기기에 바로 보낸다 (그리고 다음 정각이 멀면 끝낸다)', async () => {
+  const r = await hourRun(fakeDb(oneSub('u7')), K('07:20:00'));
+  assert.deepStrictEqual({ calls: r.calls.length, sleeps: r.sleeps.length }, { calls: 1, sleeps: 0 });
+  assert.deepStrictEqual(r.sentAt, ['2026-12-30T22:20:00.000Z']);
+});
+
+test('밀린 기기를 챙긴 뒤, 가까운 정각도 맡아 기다린다', async () => {
+  const db = fakeDb({ ...oneSub('u7'), ...oneSub('u8', { amHour: 8 }) });
+  const r = await hourRun(db, K('07:40:00'));
+  assert.deepStrictEqual(r.sentAt, ['2026-12-30T22:40:00.000Z', '2026-12-30T23:00:00.000Z']); // 7시 기기는 바로, 8시 기기는 정각에
+  assert.deepStrictEqual({ first: r.first.sent, second: r.counts.sent }, { first: 1, second: 1 });
+});
+
+test('알림 시간대가 아니면 구독을 읽지도 않는다', async () => {
+  const db = fakeDb(oneSub('u7'));
+  db.collection = () => { throw new Error('읽으면 안 됨'); };
+  for (const t of ['02:00:00', '14:30:00', '04:20:00']) {
+    const r = await hourRun(db, K(t));
+    assert.deepStrictEqual({ idle: r.idle, ok: r.ok, calls: r.calls.length }, { idle: true, ok: true, calls: 0 });
+  }
+});
+
+test('정각이 코앞이어도 밀린 기기를 먼저 챙기고(마지막 기회일 수 있다), 정각 몫은 정각에 보낸다', async () => {
+  const db = fakeDb({ ...oneSub('u7'), ...oneSub('u5', { amHour: 5 }) });
+  const r = await hourRun(db, K('06:59:30'));
+  assert.deepStrictEqual(r.sentAt, ['2026-12-30T21:59:30.000Z', '2026-12-30T22:00:00.000Z']); // 5시 기기는 바로, 7시 기기는 07:00:00에
+  // 07:59:30 — 5시 기기는 8시 정각이면 3시간이 차서 대상에서 빠진다. 기다리지 않고 지금 보낸다.
+  const last = await hourRun(fakeDb(oneSub('u5', { amHour: 5 })), K('07:59:30'));
+  assert.deepStrictEqual(last.sentAt, ['2026-12-30T22:59:30.000Z']);
+});
+
+test('밀린 기기를 챙기다 정각을 넘기면, 다음 정각을 기다리지 않고 그 정각 몫을 곧바로 보낸다', async () => {
+  const db = fakeDb({ ...oneSub('u7'), ...oneSub('u5', { amHour: 5 }) });
+  let clockRef;
+  const slow = fakeSend();
+  const inner = slow.sendPush;
+  slow.sendPush = async (...a) => { if (a[0].endpoint === fcm('u5')) clockRef.add(110000); return inner(...a); }; // 5시 기기를 보내는 데 110초
+  const r = await hourRun(db, K('06:58:20'), { send: slow, clockHook: c => { clockRef = c; } });
+  assert.deepStrictEqual(r.calls.map(c => c.subscription.endpoint), [fcm('u5'), fcm('u7')]);
+  assert.strictEqual(r.sentAt[1], '2026-12-30T22:00:10.000Z');   // 07:00:10 — 8시까지 기다리지 않는다
+  assert.strictEqual(r.sleeps.length, 0);
+  assert.deepStrictEqual({ first: r.first.sent, second: r.counts.sent }, { first: 1, second: 1 });
+});
+
+test('준비가 오래 걸려 정각을 넘겨 보내면, 유효 시간과 늦은 정도를 실제 시각으로 잡는다', async () => {
+  const [p, d] = sub('u22', { pmHour: 22 });
+  const db = fakeDb({ [p]: d, 'users/u22': soloUser() });
+  let clockRef;
+  const origDoc = db.doc.bind(db);
+  db.doc = path => { const ref = origDoc(path); const get = ref.get; if (path === 'users/u22') ref.get = async () => { clockRef.add(115000); return get(); }; return ref; };
+  const r = await hourRun(db, K('21:59:10'), { clockHook: c => { clockRef = c; } });
+  assert.deepStrictEqual(r.sentAt, ['2026-12-31T13:01:15.000Z']);                 // 22:01:15 (준비 시작 21:59:20 + 115초)
+  assert.strictEqual(r.calls[0].options.TTL, 2 * 3600 - 75 - 60);                // 자정 1분 전까지 — 정각 기준(7140)이 아니라 실제 시각 기준
+  assert.ok(r.lines.some(l => l === '가장 늦게 간 알림: 정한 시각보다 1분 늦음'));
+  assert.ok(r.lines.some(l => l === '정각 22:00 기준: 첫 알림 75.0초 뒤, 마지막 알림 75.0초 뒤에 보냄'));
+});
+
+test('읽고 맡는 사이 자정을 넘기면 어제 알림을 보내지 않고, 맡아 둔 것도 푼다', async () => {
+  const [p, d] = sub('u22', { pmHour: 22 });
+  const db = fakeDb({ [p]: d, 'users/u22': soloUser() });
+  let t = Date.parse(K('23:57:50'));
+  const origTx = db.runTransaction.bind(db);
+  let n = 0;
+  db.runTransaction = fn => origTx(fn).then(v => { if (n++ === 0) t += 140000; return v; }); // 맡는 데 140초 → 00:00:10
+  const send = fakeSend();
+  const r = await S.runReminders({ db, sendPush: send.sendPush, now: new Date(t), slot: 'auto', dryRun: false, data: DATA, clock: () => new Date(t) });
+  assert.deepStrictEqual({ calls: send.calls.length, late: r.counts.skippedTooLate, sent: r.counts.sent }, { calls: 0, late: 1, sent: 0 });
+  assert.deepStrictEqual({ sent: db.docs.get(p).lastSentPm, claim: db.docs.get(p).sendingPm }, { sent: undefined, claim: null });
+});
+
+test('다른 실행이 이어받은 뒤에 끝난 실행은 그 실행의 "보내는 중" 표시를 건드리지 않는다', async () => {
+  const mk = () => { const [p, d] = sub('u7'); return { p, db: fakeDb({ [p]: d, 'users/u7': soloUser() }) }; };
+  const other = { date: TODAY, until: Date.now() + 60000, owner: 'other-run' };
+  // 보내는 사이 다른 실행이 이어받음 → 실패해도 그 표시를 풀지 않는다
+  const a = mk();
+  const failing = { calls: [], sendPush: async () => { a.db.docs.set(a.p, { ...a.db.docs.get(a.p), sendingAm: other }); throw Object.assign(new Error('x'), { statusCode: 503 }); } };
+  await run(a.db, { send: failing, opts: { now: at31('07:00'), slot: 'auto' } });
+  assert.deepStrictEqual(a.db.docs.get(a.p).sendingAm, other);
+  // 성공했으면 보냄 표시는 쓰되(사실이므로) 남의 표시는 그대로 둔다
+  const b = mk();
+  const ok = { calls: [], sendPush: async () => { b.db.docs.set(b.p, { ...b.db.docs.get(b.p), sendingAm: other }); } };
+  await run(b.db, { send: ok, opts: { now: at31('07:00'), slot: 'auto' } });
+  assert.deepStrictEqual({ sent: b.db.docs.get(b.p).lastSentAm, claim: b.db.docs.get(b.p).sendingAm }, { sent: TODAY, claim: other });
+  // 보내는 사이 그 기기에 다른 계정이 로그인함 → 새 계정의 문서에 보냄 표시를 쓰지 않는다
+  const c = mk();
+  const swap = { calls: [], sendPush: async () => { c.db.docs.set(c.p, { ...c.db.docs.get(c.p), uid: 'newUser', sendingAm: undefined }); } };
+  const rc = await run(c.db, { send: swap, opts: { now: at31('07:00'), slot: 'auto' } });
+  assert.deepStrictEqual({ sent: rc.counts.sent, mark: c.db.docs.get(c.p).lastSentAm }, { sent: 1, mark: undefined });
+});
+
+test('정각 준비가 실패하면 실패로 끝내고, 정각 전이면 표식을 지워 뒤의 실행이 맡을 수 있게 한다', async () => {
+  // 정각 40초 전, 구독 목록을 읽다가 실패 → 아직 정각 전이므로 표식을 지운다
+  const db = fakeDb(oneSub('u7'));
+  const orig = db.collection.bind(db);
+  let n = 0;
+  db.collection = name => (name === 'pushSubs' && ++n === 2) ? { limit: () => ({ get: async () => { throw new Error('UNAVAILABLE'); } }) } : orig(name);
+  await assert.rejects(hourRun(db, K('06:40:00')), /UNAVAILABLE/);
+  assert.ok(![...db.docs.keys()].some(k => k.startsWith('pushLeases/')));
+  // 프로필 하나를 못 읽은 경우: 준비된 것은 정각에 보내고 나서 실패로 끝낸다 (정각이 지났으니 표식은 그대로 — 뒤의 실행이 못 받은 기기를 챙긴다)
+  const db2 = fakeDb({ ...oneSub('u7'), ...oneSub('ok7') }, { failRead: p => p === 'users/u7' });
+  const sent = [];
+  const send = { calls: sent, sendPush: async s => { sent.push(s.endpoint); } };
+  await assert.rejects(hourRun(db2, K('06:40:00'), { send }), /읽기 실패/);
+  assert.ok(sent.length <= 1 && sent.every(e => e === fcm('ok7')));
+});
+
+test('보내는 중 예상하지 못한 오류가 나면 성공으로 끝내지 않는다', async () => {
+  const [p, d] = sub('u7');
+  const db = fakeDb({ [p]: d, 'users/u7': soloUser() });
+  let n = 0;
+  const clock = () => { if (n++ > 0) throw new Error('clock broke'); return at31('07:00'); };
+  await assert.rejects(S.runReminders({ db, sendPush: fakeSend().sendPush, now: at31('07:00'), slot: 'auto', dryRun: false, data: DATA, clock }), /clock broke/);
+});
+
+test('밀린 기기가 많아도 지금 시각이 된 기기부터 보낸다', async () => {
+  const w = {};
+  for (let i = 0; i < 20; i++) Object.assign(w, oneSub('late' + i, { amHour: 5 + (i % 2) })); // 5시·6시 기기 20대 (못 받음)
+  Object.assign(w, oneSub('onTime'));                                                          // 7시 기기
+  const r = await run(fakeDb(w), { opts: { now: at31('07:00'), slot: 'auto' } });
+  assert.strictEqual(r.calls.length, 21);
+  assert.strictEqual(r.calls[0].subscription.endpoint, fcm('onTime'));
+});
+
+test('정각을 함께 기다린 두 실행이 동시에 보내도 한 번만 간다', async () => {
+  const db = fakeDb(oneSub('u7'));
+  const send = fakeSend();
+  const [a, b] = await Promise.all([hourRun(db, K('06:59:30'), { send }), hourRun(db, K('06:59:40'), { send })]);
+  assert.strictEqual(send.calls.length, 1);
+  assert.strictEqual(a.counts.sent + b.counts.sent, 1);
+});
+
+test('연습 실행은 기다리지 않고, 기다렸을 정각만 알려 준다', async () => {
+  const db = fakeDb(oneSub('u7'));
+  const r = await hourRun(db, K('06:40:00'), { opts: { dryRun: true } });
+  assert.deepStrictEqual({ calls: r.calls.length, sleeps: r.sleeps.length }, { calls: 0, sleeps: 0 });
+  assert.ok(r.lines.some(l => l === '다음 정각 07:00까지 약 20분 — 실제 실행이면 기다렸다가 정각에 보냅니다.'));
+  assert.ok(![...db.docs.keys()].some(k => k.startsWith('pushLeases/')));
+});
+
+test('정각 표식: 지난 정각의 표식은 지우고, 기다리지 않는 설정(0분)이면 만들지 않는다', async () => {
+  const db = fakeDb({ ...oneSub('u7'), 'pushLeases/2026-12-30T21': { createdAt: 'x' }, 'pushLeases/2026-12-31T05': { createdAt: 'x' } });
+  await hourRun(db, K('06:40:00'));
+  assert.deepStrictEqual([...db.docs.keys()].filter(k => k.startsWith('pushLeases/')), ['pushLeases/2026-12-31T07']);
+  const db2 = fakeDb(oneSub('u7'));
+  const r = await hourRun(db2, K('06:40:00'), { opts: { leadMin: 0 } });
+  assert.deepStrictEqual({ calls: r.calls.length, sleeps: r.sleeps.length }, { calls: 0, sleeps: 0 });
+});
+
+test('저녁 정각도 같다 (21시), 출력에는 건수와 시각만', async () => {
+  const r = await hourRun(fakeDb(oneSub('u7')), K('20:45:00'));
+  assert.deepStrictEqual(r.sentAt, ['2026-12-31T12:00:00.000Z']);
+  assert.strictEqual(r.calls[0].payload.id, `${TODAY}#pm`);
+  for (const l of r.lines) for (const secret of ['u7', 'ENDPOINT-SECRET', 'https://', '홍길동']) assert.ok(!l.includes(secret), l);
+});
+
+test('기다릴 시간 설정(WAIT_MAX_MIN): 0~35(실행 제한 시간 안에 끝나야 한다), 없거나 이상하면 기본 30', () => {
+  assert.deepStrictEqual(['', '0', '5', '30', '35', '55', '99', 'abc', '-3'].map(v => S.leadMinutes({ WAIT_MAX_MIN: v })), [30, 0, 5, 30, 35, 35, 35, 30, 30]);
+  assert.strictEqual(S.leadMinutes({}), 30);
 });

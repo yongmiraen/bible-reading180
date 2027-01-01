@@ -8,18 +8,20 @@ name: 아침·저녁 알림
 
 on:
   schedule:
-    # 알림 시각은 기기마다 설정에서 고른다(아침 5~11시, 저녁 17~22시 — lib/reminder-logic.js의 HOURS).
-    # 그래서 그 시간대에 30분마다 돌면서 "지금 시각이 된 기기"에만 보낸다. 이미 보낸 기기는 보냄 표시(lastSentAm·lastSentPm)로 건너뛴다.
-    # GitHub 예약은 UTC 기준이고 몇 분~수십 분 늦을 수 있다. 정각은 가장 붐벼서 피한다(매시 20분·50분).
-    - cron: '20,50 19-23,0-4 * * *'  # 한국 04:20~13:50 — 아침 (정한 시각 3시간 뒤까지 다시 챙긴다)
-    - cron: '20,50 7-14 * * *'       # 한국 16:20~23:50 — 저녁
+    # 알림 시각은 기기마다 설정에서 고른다(아침 5~11시, 저녁 17~22시 정각 — lib/reminder-logic.js의 HOURS).
+    # GitHub 예약은 제때 돌지 않는다(몇 분, 심하면 몇 시간 늦는다 — 2027-01-01에 4시간 반 늦은 것을 확인).
+    # 그래서 "언제 도느냐"에 기대지 않는다: 하루 종일 20분마다 돌리고, 정각 30분 전 안쪽에 시작된 실행이
+    # 정각까지 기다렸다가 정각에 보낸다(scripts/send-reminders.js의 runOnTheHour). 정각을 지나 시작된 실행은
+    # 못 받은 기기에 바로 보낸다(3시간 안). 얼마나 밀려 오든 20분마다 하나씩은 오므로 30분 창에 하나는 걸린다.
+    # 알림 시간대가 아닐 때 돈 실행은 맨 처음 단계에서 몇 초 만에 끝난다.
+    - cron: '7,27,47 * * * *'
   workflow_dispatch:
     inputs:
       slot:
         description: '시간대 (auto=기기마다 정한 시각이 된 기기만, am/pm=시각과 상관없이 그 시간대를 켜 둔 모든 기기)'
         type: choice
         options: [auto, am, pm]
-        default: am
+        default: auto
         required: true
       dry_run:
         description: '연습 실행 (보내지 않고 건수만 출력)'
@@ -30,23 +32,36 @@ permissions:
   contents: read
   actions: write   # 맨 아래 "예약 유지" 단계가 이 워크플로를 다시 켜는 데 필요
 
-# 두 실행이 겹치지 않게 한 줄로 세운다 (앞 실행이 늦어져 다음 실행과 겹치는 경우)
-concurrency:
-  group: push-reminders
-  cancel-in-progress: false
+# 실행을 한 줄로 세우지 않는다(concurrency 없음): 정각을 기다리는 실행이 뒤의 실행을 막거나 취소시키지 않게.
+# 두 실행이 겹쳐도 한 기기에 두 번 가지 않는 것은 스크립트가 보장한다(기기마다 잠깐 맡아 두고 보낸다).
 
 jobs:
   send:
     # 포크에서는 돌지 않는다 (비밀값이 없어 실패만 한다)
     if: github.repository == 'yongmiraen/bible-reading180'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45   # 정각까지 최대 30분 기다린다 + 준비·보내기
     steps:
+      # 알림 시간대(한국 04:00~14:00, 16:00~24:00 = UTC 19:00~05:00, 07:00~15:00)가 아니면 아래 단계를 모두 건너뛴다.
+      # 스크립트도 같은 판단을 더 좁게 한다(lib/reminder-logic.js의 windowOpen) — 여기는 그보다 넉넉해야 한다.
+      - name: 알림 시간대인지 확인
+        id: gate
+        run: |
+          h=$((10#$(date -u +%H)))
+          if [ "$GITHUB_EVENT_NAME" != "schedule" ] || [ "$h" -ge 19 ] || [ "$h" -lt 5 ] || { [ "$h" -ge 7 ] && [ "$h" -lt 15 ]; }; then
+            echo "open=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "open=false" >> "$GITHUB_OUTPUT"
+            echo "알림 시간대가 아니라 건너뜁니다."
+          fi
+
       - uses: actions/checkout@v7
+        if: steps.gate.outputs.open == 'true'
         with:
           persist-credentials: false
 
       - uses: actions/setup-node@v7
+        if: steps.gate.outputs.open == 'true'
         with:
           node-version: 24
           cache: npm
@@ -54,10 +69,14 @@ jobs:
       # 보내는 데 필요한 패키지만 설치 (dependencies: firebase-admin, web-push).
       # 테스트용 패키지(devDependencies: playwright 등)는 설치하지 않는다.
       - name: 패키지 설치
+        if: steps.gate.outputs.open == 'true'
         run: npm ci --omit=dev --ignore-scripts
 
       - name: 알림 보내기
+        if: steps.gate.outputs.open == 'true'
         env:
+          # 정각 몇 분 전부터 기다릴지 (저장소 변수 WAIT_MAX_MIN으로 바꿀 수 있다. 없으면 30, 0이면 기다리지 않는다)
+          WAIT_MAX_MIN: ${{ vars.WAIT_MAX_MIN }}
           INPUT_SLOT: ${{ inputs.slot }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
@@ -65,7 +84,7 @@ jobs:
           VAPID_PUBLIC_KEY: ${{ vars.VAPID_PUBLIC_KEY }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-            # 비밀값을 아직 등록하지 않았으면 예약 실행은 조용히 건너뛴다 (30분마다 실패 메일이 오지 않게).
+            # 비밀값을 아직 등록하지 않았으면 예약 실행은 조용히 건너뛴다 (20분마다 실패 메일이 오지 않게).
             # 손으로 돌린 실행은 아래 스크립트가 무엇이 빠졌는지 알려 주며 실패한다.
             if [ -z "$FIREBASE_SERVICE_ACCOUNT" ] || [ -z "$VAPID_PRIVATE_KEY" ]; then
               echo "::warning::비밀값(FIREBASE_SERVICE_ACCOUNT, VAPID_PRIVATE_KEY)이 등록되지 않아 알림을 보내지 않았습니다."

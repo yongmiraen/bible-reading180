@@ -2021,7 +2021,7 @@ function renderPushRow() {
       <div class="form-row push-row" style="color:var(--text)">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px"><b>🔔 아침·저녁 알림</b>${btn}</div>
         <span style="color:var(--muted);font-size:.85rem">${desc}</span>
-        ${st === 'on' ? `<div class="push-times">${pushTimeSelect('am', t.am)}${pushTimeSelect('pm', t.pm)}<span class="push-times-note">정한 시각 무렵에 와요. 10~20분쯤 차이가 날 수 있어요.</span></div>` : ''}
+        ${st === 'on' ? `<div class="push-times">${pushTimeSelect('am', t.am)}${pushTimeSelect('pm', t.pm)}<span class="push-times-note">정한 시각 정각에 맞춰 보내요. 통신 상태나 휴대폰의 절전 설정에 따라 조금 늦게 올 수 있어요.</span></div>` : ''}
         ${broken ? `<span role="alert" style="color:var(--bad);font-size:.85rem">${pushFailText()} <button class="link-btn" id="pushRetryBtn">다시 연결</button></span>` : ''}
         ${st === 'on' ? '<div><button class="link-btn" id="pushTestBtn">이 기기에 시험 알림 띄워 보기</button></div>' : ''}
       </div>`;

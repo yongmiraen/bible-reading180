@@ -110,3 +110,50 @@ test('에뮬레이터: 명령줄 실제 실행인데 푸시 키가 없으면 Fir
   assert.match(out.stdout, /^실패: /m);
   assert.strictEqual((await subRef('devA').get()).data().lastSentAm, undefined);
 });
+
+// ── 정각에 맞춰 보내기: 실제 firebase-admin의 트랜잭션·create()로 확인 ──
+function hourRun(start, over = {}) {
+  let t = Date.parse(start);
+  const calls = over.calls || [], lines = [], sentAt = [];
+  const inner = fakeSend(calls);
+  const sendPush = async (...a) => { sentAt.push(new Date(t).toISOString()); return inner(...a); };
+  return S.runOnTheHour({
+    db, sendPush, dryRun: false, log: l => lines.push(l),
+    nowFn: () => new Date(t), sleep: async ms => { t += ms; },
+  }).then(r => ({ ...r, calls, lines, sentAt }));
+}
+
+test('에뮬레이터: 정각 전에 시작한 실행이 정각에 보내고, 보냄 표시를 쓰고, 보내는 중 표시는 지운다', async () => {
+  const r = await hourRun('2026-12-31T06:40:00+09:00');
+  assert.deepStrictEqual([...new Set(r.sentAt)], ['2026-12-30T22:00:00.000Z']); // 모두 07:00:00 정각
+  assert.deepStrictEqual({ sent: r.counts.sent, cleaned: r.counts.cleaned, failed: r.counts.failed }, { sent: 2, cleaned: 1, failed: 0 });
+  const a = (await subRef('devA').get()).data();
+  assert.deepStrictEqual({ sent: a.lastSentAm, claim: a.sendingAm }, { sent: '2026-12-31', claim: null });
+  assert.strictEqual((await db.doc('pushLeases/2026-12-31T07').get()).exists, true);
+  // 같은 정각을 노린 다른 실행: 표식이 이미 있어(create가 ALREADY_EXISTS) 기다리지 않고, 보낼 것도 없다
+  const again = await hourRun('2026-12-31T06:45:00+09:00');
+  assert.strictEqual(again.calls.length, 0);
+  assert.ok(again.lines.some(l => l.includes('다른 실행이 맡고 있어')));
+});
+
+test('에뮬레이터: 같은 순간에 보내려는 두 실행 — 트랜잭션이 한 기기에 한 번만 보내게 한다', async () => {
+  const calls = [];
+  const [x, y] = await Promise.all([
+    hourRun('2026-12-31T07:20:00+09:00', { calls }),
+    hourRun('2026-12-31T07:20:00+09:00', { calls }),
+  ]);
+  const ok = calls.filter(c => !c.endpoint.includes('status410')).map(c => c.endpoint).sort();
+  assert.deepStrictEqual(ok, [fcm('devA'), fcm('devC')]); // 기기마다 한 번씩만
+  assert.strictEqual(x.counts.sent + y.counts.sent, 2);
+});
+
+test('에뮬레이터: 보내는 중 표시가 살아 있으면 건너뛰고, 시간이 지난 표시는 이어받는다', async () => {
+  await subRef('devA').update({ sendingAm: { date: '2026-12-31', until: Date.now() + 60000 } });
+  const r1 = await hourRun('2026-12-31T07:20:00+09:00');
+  assert.ok(!r1.calls.some(c => c.endpoint === fcm('devA')));
+  assert.strictEqual(r1.counts.skippedBusy, 1);
+  await subRef('devA').update({ sendingAm: { date: '2026-12-31', until: Date.now() - 1 } });
+  const r2 = await hourRun('2026-12-31T07:40:00+09:00');
+  assert.deepStrictEqual(r2.calls.map(c => c.endpoint), [fcm('devA')]);
+  assert.strictEqual((await subRef('devA').get()).data().lastSentAm, '2026-12-31');
+});
