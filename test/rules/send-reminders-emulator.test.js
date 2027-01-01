@@ -54,7 +54,7 @@ const runOnce = async (over = {}) => {
   return { ...r, calls, lines };
 };
 
-test('에뮬레이터: 대상 선정 → lastSent 기록 → 410 정리, 다시 돌리면 안 보냄', async () => {
+test('에뮬레이터: 대상 선정 → 보냄 표시 기록 → 410 정리, 다시 돌리면 안 보냄', async () => {
   const first = await runOnce();
   assert.deepStrictEqual(
     { subs: first.counts.subs, targets: first.counts.targets, sent: first.counts.sent, nothing: first.counts.skippedNothingDue, cleaned: first.counts.cleaned, failed: first.counts.failed },
@@ -63,9 +63,9 @@ test('에뮬레이터: 대상 선정 → lastSent 기록 → 410 정리, 다시 
   assert.strictEqual(titles[fcm('devA')].title, '오늘의 말씀 · Day 12');
   assert.strictEqual(titles[fcm('devC')].title, '오늘의 말씀 · Day 12'); // 조 시작일 + 조원 문서의 365일 일정
   assert.notStrictEqual(titles[fcm('devC')].body, titles[fcm('devA')].body);
-  assert.strictEqual((await subRef('devA').get()).data().lastSent, '2026-12-31#am');
-  assert.strictEqual((await subRef('devC').get()).data().lastSent, '2026-12-31#am');
-  assert.strictEqual((await subRef('devB').get()).data().lastSent, undefined);
+  assert.strictEqual((await subRef('devA').get()).data().lastSentAm, '2026-12-31');
+  assert.strictEqual((await subRef('devC').get()).data().lastSentAm, '2026-12-31');
+  assert.strictEqual((await subRef('devB').get()).data().lastSentAm, undefined);
   assert.strictEqual((await subRef('status410').get()).exists, false);
 
   const second = await runOnce();
@@ -74,7 +74,7 @@ test('에뮬레이터: 대상 선정 → lastSent 기록 → 410 정리, 다시 
     { subs: 3, sent: 0, already: 2, nothing: 1 });
 });
 
-test('에뮬레이터: lastSent를 쓸 때 앱이 쓴 다른 필드는 그대로 남는다', async () => {
+test('에뮬레이터: 보냄 표시를 쓸 때 앱이 쓴 다른 필드는 그대로 남는다', async () => {
   await runOnce();
   const d = (await subRef('devA').get()).data();
   assert.deepStrictEqual({ uid: d.uid, mode: d.mode, groupId: d.groupId, endpoint: d.endpoint, keys: d.keys },
@@ -85,7 +85,7 @@ test('에뮬레이터: 연습 실행은 보내지도 쓰지도 지우지도 않�
   const r = await runOnce({ dryRun: true });
   assert.strictEqual(r.calls.length, 0);
   assert.deepStrictEqual({ targets: r.counts.targets, sent: r.counts.sent, cleaned: r.counts.cleaned }, { targets: 3, sent: 0, cleaned: 0 });
-  assert.strictEqual((await subRef('devA').get()).data().lastSent, undefined);
+  assert.strictEqual((await subRef('devA').get()).data().lastSentAm, undefined);
   assert.strictEqual((await subRef('status410').get()).exists, true);
 });
 
@@ -96,10 +96,10 @@ test('에뮬레이터: 명령줄 연습 실행 — 키 없이 붙고, 건수만 
   assert.strictEqual(out.status, 0, out.stdout + out.stderr);
   const lines = out.stdout.trim().split(/\r?\n/);
   assert.match(lines[0], /^\[알림\] \d{4}-\d{2}-\d{2} 저녁\(pm\) · 연습 실행\(보내지 않음\)$/);
-  assert.match(lines[1], /^구독 4 · 대상 \d+ · 보냄 0 · 건너뜀\(남은 일 없음\) \d+ · 건너뜀\(이미 보냄\) 0 · 건너뜀\(잘못된 구독\) 0 · 정리 0 · 실패 0$/);
+  assert.match(lines[1], /^구독 4 · 대상 \d+ · 보냄 0 · 건너뜀\(지금 시각 아님·꺼 둠\) 0 · 건너뜀\(남은 일 없음\) \d+ · 건너뜀\(이미 보냄\) 0 · 건너뜀\(잘못된 구독\) 0 · 정리 0 · 실패 0$/);
   assert.strictEqual(lines.length, 2);
   for (const s of ['uid', 'GRP001', 'ENDPOINT-SECRET', 'https://', '조원']) assert.ok(!(out.stdout + out.stderr).includes(s), s);
-  assert.strictEqual((await subRef('devA').get()).data().lastSent, undefined);
+  assert.strictEqual((await subRef('devA').get()).data().lastSentAm, undefined);
 });
 
 test('에뮬레이터: 명령줄 실제 실행인데 푸시 키가 없으면 Firestore를 건드리기 전에 1로 끝난다', async () => {
@@ -108,5 +108,5 @@ test('에뮬레이터: 명령줄 실제 실행인데 푸시 키가 없으면 Fir
   const out = spawnSync(process.execPath, [path.join(ROOT, 'scripts/send-reminders.js')], { env, encoding: 'utf8', timeout: 60000 });
   assert.strictEqual(out.status, 1, out.stdout + out.stderr);
   assert.match(out.stdout, /^실패: /m);
-  assert.strictEqual((await subRef('devA').get()).data().lastSent, undefined);
+  assert.strictEqual((await subRef('devA').get()).data().lastSentAm, undefined);
 });

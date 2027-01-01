@@ -409,7 +409,7 @@
     catch (e) { console.warn('per-key profile update failed, fallback to full save:', e.code || e); return false; }
   }
   // === 아침·저녁 알림 구독 (pushSubs/{subId}) ===
-  // merge로 쓴다: 보내는 스크립트가 적은 lastSent를 지우지 않게(규칙도 앱 몫의 필드만 허용).
+  // merge로 쓴다: 보내는 스크립트가 적은 보냄 표시(lastSentAm·lastSentPm)를 지우지 않게(규칙도 앱 몫의 필드만 허용).
   async function savePushSub(subId, data) {
     const user = await ensureSignedIn();
     await db.collection('pushSubs').doc(subId).set({
@@ -418,6 +418,9 @@
       groupId: data.groupId || null,
       endpoint: data.endpoint,
       keys: { p256dh: data.keys.p256dh, auth: data.keys.auth },
+      // 알림 시각(한국 시각의 "시"): 숫자 또는 null(그 시간대는 받지 않음)
+      amHour: Number.isInteger(data.amHour) ? data.amHour : null,
+      pmHour: Number.isInteger(data.pmHour) ? data.pmHour : null,
       updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
     }, { merge: true });
   }

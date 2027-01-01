@@ -165,22 +165,25 @@ test('암송 시작일: 혼자 모드는 프로필, 조 모드는 조 문서', (
   // 조 모드: 프로필의 memoStart는 쓰지 않는다
   assert.strictEqual(build({ sub: GROUP, profile, group: { startDate: null }, member: null, todayISO: START }), null);
   const g = { startDate: null, memoStart: START };
-  assert.strictEqual(build({ sub: GROUP, profile: { memorized: {} }, group: g, member: null, todayISO: START }).target, 'memorize');
+  assert.strictEqual(build({ sub: GROUP, profile: { memorized: {} }, group: g, member: { readDays: {} }, todayISO: START }).target, 'memorize');
   // 조 모드에서도 외운 기록은 프로필(원본) 기준
   assert.strictEqual(build({ sub: GROUP, profile: { memorized: { [W1A]: '2026-12-20', [W1B]: '2026-12-20' } }, group: g, member: { readDays: {} }, todayISO: START }), null);
   // 혼자 모드: 조의 memoStart는 쓰지 않는다
   assert.strictEqual(build({ sub: SOLO, profile: { memorized: {} }, group: g, todayISO: START }), null);
 });
 
-test('조 모드에서 조 문서가 없으면 암송 시작일도 없어 알림 없음, 조원 문서만 없으면 암송은 판단', () => {
+test('조 모드에서 조 문서가 없거나 조원이 아니면(나간 조) 알림 없음', () => {
   const profile = memoProfile({}, START);
+  const group = { startDate: START, memoStart: START };
   assert.strictEqual(build({ sub: GROUP, profile, group: null, member: null, todayISO: START }), null);
-  assert.deepStrictEqual(build({ sub: GROUP, profile, group: { startDate: START, memoStart: START }, member: null, todayISO: START }),
+  assert.strictEqual(build({ sub: GROUP, profile, group, member: null, todayISO: START }), null);
+  // 조원이면 암송을 알린다 (읽기는 이미 했다고 치고)
+  assert.deepStrictEqual(build({ sub: GROUP, profile, group, member: { plan: '180', readDays: { 1: true } }, todayISO: START }),
     { title: '이번 주 암송', body: `「${T1}」 2구절이 남았어요`, target: 'memorize' });
 });
 
 test('프로필이 없으면 암송은 "아직 하나도 안 외움"', () => {
-  assert.strictEqual(build({ sub: GROUP, profile: null, group: { startDate: null, memoStart: START }, member: null, todayISO: START }).body,
+  assert.strictEqual(build({ sub: GROUP, profile: null, group: { startDate: null, memoStart: START }, member: { readDays: {} }, todayISO: START }).body,
     `「${T1}」 2구절이 남았어요`);
 });
 
@@ -224,5 +227,64 @@ test('제목은 모든 일차·소주제에서 짧다 (접힌 알림에서 잘�
       const m = build({ slot, todayISO: ML.addDays(START, w * 7), profile: memo });
       assert.ok(m.title.length <= 25 && m.body.length <= 40, `${slot} ${w + 1}주차: ${m.body}`);
     }
+  }
+});
+
+// ── 기기마다 정한 알림 시각 ──
+const kst = hhmm => new Date(`2026-12-31T${hhmm}:00+09:00`);
+
+test('알림 시각: 없으면 기본(아침 7시·저녁 21시), null이면 받지 않음, 범위 밖·이상한 값은 기본', () => {
+  assert.deepStrictEqual(R.HOURS, { am: { min: 5, max: 11, def: 7 }, pm: { min: 17, max: 22, def: 21 } });
+  assert.strictEqual(R.slotHour({}, 'am'), 7);
+  assert.strictEqual(R.slotHour({}, 'pm'), 21);
+  assert.strictEqual(R.slotHour({ amHour: 9, pmHour: 18 }, 'am'), 9);
+  assert.strictEqual(R.slotHour({ amHour: 9, pmHour: 18 }, 'pm'), 18);
+  assert.strictEqual(R.slotHour({ amHour: null }, 'am'), null);
+  assert.strictEqual(R.slotHour({ pmHour: null }, 'pm'), null);
+  for (const bad of [4, 12, 7.5, '8', -1, NaN, {}]) assert.strictEqual(R.slotHour({ amHour: bad }, 'am'), 7, String(bad));
+  for (const bad of [16, 23, '21', 0]) assert.strictEqual(R.slotHour({ pmHour: bad }, 'pm'), 21, String(bad));
+  assert.strictEqual(R.slotHour({}, 'noon'), null);
+});
+
+test('지금 보낼 시간대: 정한 시각 15분 전부터 3시간 뒤까지', () => {
+  const sub = {}; // 기본 7시·21시
+  assert.strictEqual(R.dueSlot(sub, kst('06:44')), null);
+  assert.strictEqual(R.dueSlot(sub, kst('06:45')), 'am');
+  assert.strictEqual(R.dueSlot(sub, kst('06:50')), 'am'); // 정시 10분 전에 도는 예약 실행
+  assert.strictEqual(R.dueSlot(sub, kst('09:59')), 'am'); // 빠진 실행을 뒤의 실행이 챙김
+  assert.strictEqual(R.dueSlot(sub, kst('10:00')), null);
+  assert.strictEqual(R.dueSlot(sub, kst('20:44')), null);
+  assert.strictEqual(R.dueSlot(sub, kst('20:50')), 'pm');
+  assert.strictEqual(R.dueSlot(sub, kst('23:59')), 'pm');
+  assert.strictEqual(R.dueSlot(sub, new Date('2027-01-01T00:10:00+09:00')), null); // 자정을 넘기면 저녁 몫은 끝
+});
+
+test('지금 보낼 시간대: 기기마다 다른 시각, 꺼 둔 시간대는 없음', () => {
+  const early = { amHour: 5, pmHour: 17 }, late = { amHour: 11, pmHour: 22 };
+  assert.strictEqual(R.dueSlot(early, kst('04:50')), 'am');
+  assert.strictEqual(R.dueSlot(late, kst('04:50')), null);
+  assert.strictEqual(R.dueSlot(late, kst('10:50')), 'am');
+  assert.strictEqual(R.dueSlot(late, kst('13:50')), 'am');
+  assert.strictEqual(R.dueSlot(late, kst('14:00')), null);
+  assert.strictEqual(R.dueSlot(early, kst('16:50')), 'pm');
+  assert.strictEqual(R.dueSlot(late, kst('16:50')), null);
+  assert.strictEqual(R.dueSlot(late, kst('21:50')), 'pm');
+  assert.strictEqual(R.dueSlot({ amHour: null }, kst('07:00')), null);
+  assert.strictEqual(R.dueSlot({ pmHour: null }, kst('21:00')), null);
+  assert.strictEqual(R.dueSlot({ amHour: null }, kst('21:00')), 'pm');
+  // 아침과 저녁의 창은 어떤 조합에서도 겹치지 않는다
+  for (let m = 0; m < 1440; m += 5) {
+    const t = new Date(Date.parse('2026-12-31T00:00:00+09:00') + m * 60000);
+    const a = R.dueSlot({ amHour: 11, pmHour: null }, t), p = R.dueSlot({ amHour: null, pmHour: 17 }, t);
+    assert.ok(!(a && p), `${m}분에 겹침`);
+  }
+});
+
+test('예약 실행 시각(매시 20분·50분)이 고를 수 있는 모든 시각을 15분 전~정시 사이에 한 번은 지난다', () => {
+  for (const slot of ['am', 'pm']) for (let h = R.HOURS[slot].min; h <= R.HOURS[slot].max; h++) {
+    const hh = String(h - 1).padStart(2, '0');
+    assert.strictEqual(R.dueSlot({ [slot + 'Hour']: h }, kst(`${hh}:50`)), slot, `${h}시`);
+    assert.strictEqual(R.dueSlot({ [slot + 'Hour']: h }, kst(`${hh}:20`)), null, `${h}시: 40분 전에는 아직 아님`);
+    assert.strictEqual(R.dueSlot({ [slot + 'Hour']: h }, kst(`${String(h).padStart(2, '0')}:20`)), slot, `${h}시: 20분 뒤 실행이 챙김`);
   }
 });

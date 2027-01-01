@@ -29,6 +29,7 @@ after(async () => { if (env) await env.cleanup(); });
 beforeEach(async () => { await env.clearFirestore(); });
 
 const google = uid => env.authenticatedContext(uid, { firebase: { sign_in_provider: 'google.com', identities: {} } }).firestore();
+const emailUser = uid => env.authenticatedContext(uid, { firebase: { sign_in_provider: 'password', identities: {} } }).firestore();
 const anonymous = uid => env.authenticatedContext(uid, { firebase: { sign_in_provider: 'anonymous', identities: {} } }).firestore();
 const subRef = (db, endpoint = ENDPOINT) => doc(db, 'pushSubs', subId(endpoint));
 const subData = (uid, over = {}) => ({ uid, mode: 'solo', groupId: null, endpoint: ENDPOINT, keys: { ...KEYS }, updatedAt: serverTimestamp(), ...over });
@@ -63,14 +64,17 @@ test('pushSubs: 해시는 UTF-8 바이트 기준 (ASCII가 아닌 글자가 섞�
 test('pushSubs: 익명 계정 거부', async () => {
   await assertFails(setDoc(subRef(anonymous(ME)), subData(ME)));
 });
+test('pushSubs: Google이 아닌 로그인 방식은 거부 (앱은 Google 로그인만 쓴다)', async () => {
+  await assertFails(setDoc(subRef(emailUser(ME)), subData(ME)));
+});
 test('pushSubs: 로그인하지 않으면 거부', async () => {
   await assertFails(setDoc(subRef(env.unauthenticatedContext().firestore()), subData(ME)));
 });
 test('pushSubs: 다른 uid로 쓰기 거부', async () => {
   await assertFails(setDoc(subRef(google(ME)), subData(OTHER)));
 });
-test('pushSubs: 허용 밖 필드 거부 (lastSent 포함)', async () => {
-  await assertFails(setDoc(subRef(google(ME)), subData(ME, { lastSent: '2026-12-31#am' })));
+test('pushSubs: 허용 밖 필드 거부 (보냄 표시 포함)', async () => {
+  await assertFails(setDoc(subRef(google(ME)), subData(ME, { lastSentAm: '2026-12-31' })));
   await assertFails(setDoc(subRef(google(ME)), subData(ME, { note: 'x' })));
 });
 test('pushSubs: mode·groupId 형식 오류 거부', async () => {
@@ -103,16 +107,33 @@ test('pushSubs: updatedAt은 서버 시각이어야 한다', async () => {
   await assertFails(setDoc(subRef(google(ME)), subData(ME, { updatedAt: new Date(2020, 0, 1) })));
 });
 
+test('pushSubs: 알림 시각 — 아침 5~11시, 저녁 17~22시, null(받지 않음), 필드 없음 허용', async () => {
+  await assertSucceeds(setDoc(subRef(google(ME)), subData(ME, { amHour: 7, pmHour: 21 })));
+  await assertSucceeds(setDoc(subRef(google(ME)), subData(ME, { amHour: 5, pmHour: 22 }), { merge: true }));
+  await assertSucceeds(setDoc(subRef(google(ME)), subData(ME, { amHour: 11, pmHour: 17 }), { merge: true }));
+  await assertSucceeds(setDoc(subRef(google(ME)), subData(ME, { amHour: null, pmHour: null }), { merge: true }));
+  assert.strictEqual((await readRaw()).amHour, null);
+  await assertSucceeds(setDoc(subRef(google(ME), ENDPOINT + 'x'), { ...subData(ME), endpoint: ENDPOINT + 'x' })); // 필드 없이
+});
+test('pushSubs: 알림 시각 — 범위 밖·정수가 아닌 값 거부', async () => {
+  for (const bad of [{ amHour: 4 }, { amHour: 12 }, { amHour: 7.5 }, { amHour: '7' }, { amHour: true }, { pmHour: 16 }, { pmHour: 23 }, { pmHour: '21' }, { pmHour: 21.5 }]) {
+    await assertFails(setDoc(subRef(google(ME)), subData(ME, bad)));
+  }
+  await seed({ uid: ME });
+  await assertFails(setDoc(subRef(google(ME)), subData(ME, { amHour: 3 }), { merge: true }));
+  await assertFails(updateDoc(subRef(google(ME)), { pmHour: 23, updatedAt: serverTimestamp() }));
+});
+
 // ── 고치기 ──
-test('pushSubs: 본인 문서 mode·groupId 다시 쓰기 허용, lastSent는 그대로 남는다', async () => {
-  await seed({ uid: ME, lastSent: '2026-12-31#am' });
+test('pushSubs: 본인 문서 mode·groupId 다시 쓰기 허용, 보냄 표시는 그대로 남는다', async () => {
+  await seed({ uid: ME, lastSentAm: '2026-12-31' });
   await assertSucceeds(setDoc(subRef(google(ME)), subData(ME, { mode: 'group', groupId: 'TEST01' }), { merge: true }));
   const after = await readRaw();
   assert.strictEqual(after.mode, 'group');
-  assert.strictEqual(after.lastSent, '2026-12-31#am');
+  assert.strictEqual(after.lastSentAm, '2026-12-31');
 });
 test('pushSubs: 다른 계정 소유 문서는 가져올 수 없다 (전체를 다시 써도, uid만 바꿔도)', async () => {
-  await seed({ uid: OTHER, lastSent: '2026-12-31#am' });
+  await seed({ uid: OTHER, lastSentAm: '2026-12-31' });
   await assertFails(setDoc(subRef(google(ME)), subData(ME), { merge: true }));
   // 주소를 몰라도 문서 ID만 알면 되는 부분 갱신 — 병합된 결과가 형식에 맞더라도 거부
   await assertFails(updateDoc(subRef(google(ME)), { uid: ME, updatedAt: serverTimestamp() }));
@@ -123,14 +144,14 @@ test('pushSubs: 익명 계정은 덮어쓸 수 없다', async () => {
   await seed({ uid: OTHER });
   await assertFails(setDoc(subRef(anonymous(ME)), subData(ME), { merge: true }));
 });
-test('pushSubs: 앱은 lastSent를 바꾸거나 지울 수 없다', async () => {
-  await seed({ uid: ME, lastSent: '2026-12-31#am' });
+test('pushSubs: 앱은 보냄 표시를 바꾸거나 지울 수 없다', async () => {
+  await seed({ uid: ME, lastSentAm: '2026-12-31' });
   const db = google(ME);
-  await assertFails(setDoc(subRef(db), subData(ME, { lastSent: '2026-12-31#pm' }), { merge: true }));
-  await assertFails(updateDoc(subRef(db), { lastSent: 'x', updatedAt: serverTimestamp() }));
-  // merge 없이 통째로 쓰면 lastSent가 지워지므로 거부된다 → 앱은 반드시 merge로 쓴다
+  await assertFails(setDoc(subRef(db), subData(ME, { lastSentAm: '2027-01-01' }), { merge: true }));
+  await assertFails(updateDoc(subRef(db), { lastSentAm: 'x', updatedAt: serverTimestamp() }));
+  // merge 없이 통째로 쓰면 보냄 표시가 지워지므로 거부된다 → 앱은 반드시 merge로 쓴다
   await assertFails(setDoc(subRef(db), subData(ME)));
-  assert.strictEqual((await readRaw()).lastSent, '2026-12-31#am');
+  assert.strictEqual((await readRaw()).lastSentAm, '2026-12-31');
 });
 test('pushSubs: 고칠 때도 uid는 본인, updatedAt은 서버 시각', async () => {
   await seed({ uid: ME });

@@ -1939,13 +1939,19 @@ function pushCtx() {
 // render()마다 불리지만 바뀐 것이 없으면 push.js가 바로 돌아온다.
 function pushSync() {
   if (!window.Push || !volatile.authReady || volatile.needsLogin || !volatile.userId || !isGoogleLinked()) return;
-  if (isSetUp()) Push.sync(pushCtx()); else Push.forget();
+  if (!isSetUp()) { Push.forget(); return; }
+  // 설정 화면을 보고 있는 동안 연결 상태(성공↔실패)가 바뀌면 알림 줄을 다시 그린다.
+  // 상태가 바뀐 때에만 그리므로 render → pushSync → render로 맴돌지 않는다.
+  const before = Push.failed();
+  Push.sync(pushCtx()).then(() => {
+    if (Push.failed() !== before && state.view === 'settings' && !volatile.needsLogin) renderFromSync();
+  });
 }
 function pushResultToast(st) {
   toast({
     on: '알림을 켰어요. 아침·저녁에 알려드릴게요 🔔',
     denied: '알림이 차단되어 있어요. 휴대폰 설정에서 알림을 허용해주세요.',
-    error: '알림을 켜지 못했어요. 인터넷 연결을 확인하고 다시 시도해주세요.',
+    error: pushFailText(),
   }[st] || '알림을 켜지 않았어요. 설정에서 언제든 켤 수 있어요.');
 }
 async function pushTurnOn(btn) {
@@ -1980,12 +1986,25 @@ function bindPushBanner() {
   if ($('pushNoBtn')) $('pushNoBtn').onclick = () => { Push.dismiss(); toast('알림은 설정에서 언제든 켤 수 있어요'); render(); };
   if ($('pushIosCloseBtn')) $('pushIosCloseBtn').onclick = () => { Push.dismiss('ios'); render(); };
 }
+// 알림 시각 표시: 7 → '오전 7시', 21 → '오후 9시'
+function pushHourLabel(h) { return h < 12 ? `오전 ${h}시` : `오후 ${h === 12 ? 12 : h - 12}시`; }
+let _pushTimeSaving = false; // 알림 시각을 저장하는 중 — 그동안 화면을 다시 그려도 선택 상자는 잠긴 채로 둔다
+function pushTimeSelect(slot, value) {
+  const r = Push.HOURS[slot];
+  let opts = `<option value=""${value === null ? ' selected' : ''}>받지 않음</option>`;
+  for (let h = r.min; h <= r.max; h++) opts += `<option value="${h}"${value === h ? ' selected' : ''}>${pushHourLabel(h)}</option>`;
+  return `<label class="push-time">${slot === 'am' ? '아침' : '저녁'} <select id="push${slot === 'am' ? 'Am' : 'Pm'}Sel" aria-label="${slot === 'am' ? '아침' : '저녁'} 알림 시각"${_pushTimeSaving ? ' disabled' : ''}>${opts}</select></label>`;
+}
 // 설정 화면의 알림 줄
 function renderPushRow() {
   if (!window.Push) return '';
   const st = Push.status();
+  const t = Push.times();
+  const when = [t.am !== null ? `${pushHourLabel(t.am)}쯤` : '', t.pm !== null ? `${pushHourLabel(t.pm)}쯤` : ''].filter(Boolean).join(', ');
   const desc = {
-    on: '켜져 있어요 · 아침 7시쯤, 저녁 9시쯤<br>오늘 말씀을 안 읽었거나 이번 주 암송이 남았을 때만 알려드려요.',
+    on: when
+      ? `켜져 있어요 · ${when}<br>오늘 말씀을 안 읽었거나 이번 주 암송이 남았을 때만 알려드려요.`
+      : '켜져 있지만 아침·저녁 모두 "받지 않음"이라 알림이 오지 않아요.',
     off: '꺼져 있어요.',
     ask: '꺼져 있어요.',
     denied: '휴대폰 설정에서 이 앱(브라우저)의 알림이 차단되어 있어요. 차단을 풀면 켤 수 있어요.',
@@ -2002,12 +2021,47 @@ function renderPushRow() {
       <div class="form-row push-row" style="color:var(--text)">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px"><b>🔔 아침·저녁 알림</b>${btn}</div>
         <span style="color:var(--muted);font-size:.85rem">${desc}</span>
-        ${broken ? '<span role="alert" style="color:var(--bad);font-size:.85rem">알림 연결을 마치지 못했어요. 지금은 알림이 오지 않아요. <button class="link-btn" id="pushRetryBtn">다시 연결</button></span>' : ''}
-        ${st === 'on' ? '<div><button class="link-btn" id="pushTestBtn">테스트 알림 보내기</button></div>' : ''}
+        ${st === 'on' ? `<div class="push-times">${pushTimeSelect('am', t.am)}${pushTimeSelect('pm', t.pm)}<span class="push-times-note">정한 시각 무렵에 와요. 10~20분쯤 차이가 날 수 있어요.</span></div>` : ''}
+        ${broken ? `<span role="alert" style="color:var(--bad);font-size:.85rem">${pushFailText()} <button class="link-btn" id="pushRetryBtn">다시 연결</button></span>` : ''}
+        ${st === 'on' ? '<div><button class="link-btn" id="pushTestBtn">이 기기에 시험 알림 띄워 보기</button></div>' : ''}
       </div>`;
+}
+// 구독을 서버에 저장하지 못한 까닭을 알 수 있게 알린다
+function pushFailText() {
+  const code = Push.failCode ? Push.failCode() : '';
+  if (code === 'permission-denied') return '알림 연결을 마치지 못했어요. 서버가 저장을 거부했어요(보안 규칙이 아직 적용되지 않았을 수 있어요). 앱 관리자에게 알려주세요.';
+  if (code === 'unavailable') return '알림 연결을 마치지 못했어요. 인터넷 연결을 확인해주세요.';
+  return `알림 연결을 마치지 못했어요. 지금은 알림이 오지 않아요.${code ? ` (${escapeHtml(code)})` : ''}`;
 }
 function bindPushRow() {
   const $ = id => document.getElementById(id);
+  for (const [id, slot] of [['pushAmSel', 'am'], ['pushPmSel', 'pm']]) {
+    if (!$(id)) continue;
+    $(id).onchange = async () => {
+      const v = $(id).value;
+      const prev = Push.times();
+      // 저장하는 동안에는 두 선택 상자를 잠근다: 앞선 변경의 되돌리기가 뒤의 변경을 덮지 않게
+      _pushTimeSaving = true;
+      for (const x of ['pushAmSel', 'pushPmSel']) if ($(x)) $(x).disabled = true;
+      Push.setTimes({ [slot]: v === '' ? null : +v });
+      let ok = false;
+      try { ok = await Push.sync(pushCtx(), { force: true }); } catch (e) {} finally { _pushTimeSaving = false; }
+      if (ok) toast('알림 시간을 바꿨어요. 오늘부터 적용돼요.');
+      else {
+        // 서버에 저장하지 못했으면 화면도 예전 시각으로 되돌린다(화면과 실제가 어긋나지 않게).
+        // 되돌린 값도 서버에 다시 쓴다: 시간 초과였다면 앞의 쓰기가 뒤늦게 반영될 수 있기 때문이다.
+        // 이 쓰기까지 실패하면 "연결을 마치지 못했어요" 표시가 남아 다시 연결할 수 있다.
+        const why = pushFailText();
+        Push.setTimes(prev);
+        toast(why.replace('알림 연결을 마치지 못했어요.', '알림 시간을 바꾸지 못했어요.'));
+        const before = Push.failed();
+        Push.sync(pushCtx(), { force: true }).then(() => {
+          if (Push.failed() !== before && state.view === 'settings' && !volatile.needsLogin) renderFromSync();
+        });
+      }
+      if (state.view === 'settings') render();
+    };
+  }
   if ($('pushOnBtn2')) $('pushOnBtn2').onclick = () => pushTurnOn($('pushOnBtn2'));
   if ($('pushRetryBtn')) $('pushRetryBtn').onclick = () => pushTurnOn($('pushRetryBtn'));
   if ($('pushOffBtn')) $('pushOffBtn').onclick = async () => {
@@ -2017,7 +2071,7 @@ function bindPushRow() {
     render();
   };
   if ($('pushTestBtn')) $('pushTestBtn').onclick = async () => {
-    toast(await Push.test() ? '테스트 알림을 보냈어요. 알림이 보이는지 확인해주세요.' : '알림을 띄우지 못했어요. 휴대폰의 알림 설정을 확인해주세요.');
+    toast(await Push.test() ? '시험 알림을 띄웠어요. 보이면 이 기기의 알림 허용은 정상이에요.' : '알림을 띄우지 못했어요. 휴대폰의 알림 설정을 확인해주세요.');
   };
 }
 // 알림을 눌러 들어온 경우: 읽기 알림이면 오늘 본문, 암송만 남은 알림이면 암송 화면
@@ -3026,7 +3080,8 @@ function bindSettings() {
     if (!confirm('Google 로그아웃하시겠어요?\n이 기기는 다시 익명 계정으로 돌아갑니다 (다른 기기와 분리됨). 같은 Google 계정으로 다시 로그인하면 복구 가능.')) return;
     try {
       Groups.unsubscribe();
-      if (window.Push) await Push.forget(); // 로그아웃하면 지울 권한이 없어지므로 먼저 지운다
+      // 로그아웃하면 지울 권한이 없어지므로 먼저 지운다. hold: 지운 뒤에 진행 중이던 저장·되돌리기가 구독을 되살리지 않게
+      if (window.Push) await Push.forget({ hold: true });
       await Groups.signOutToAnonymous();
       state = defaultState();
       saveState();
@@ -3035,6 +3090,7 @@ function bindSettings() {
       clearGroupCache();
       location.reload();
     } catch (e) {
+      if (window.Push) Push.resume();
       alert('로그아웃 실패: ' + (e.message || e));
     }
   };

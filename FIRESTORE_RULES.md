@@ -6,10 +6,16 @@
 >
 > **2026-12 아침·저녁 알림 기능**: 알림 구독 문서 `pushSubs/{subId}` 블록이 추가되었습니다. **알림 기능이 들어간 앱을 배포하기 전에 아래 규칙을 먼저 게시**하세요. 먼저 게시하지 않으면 알림 켜기(구독 저장)가 거부됩니다.
 > - 기기(브라우저)마다 문서 1개이고, 문서 ID는 구독 주소(endpoint)의 SHA-256 값(16진 소문자 64자)입니다.
-> - Google로 로그인한 계정만 만들고 고칠 수 있습니다(익명 계정 불가). 앱이 쓸 수 있는 필드는 `uid`, `mode`, `groupId`, `endpoint`, `keys`, `updatedAt`뿐이고, `lastSent`는 보내는 스크립트(GitHub 예약 실행, 관리자 권한)만 씁니다.
+> - Google로 로그인한 계정만 만들고 고칠 수 있습니다(익명·다른 로그인 방식 불가). 앱이 쓸 수 있는 필드는 `uid`, `mode`, `groupId`, `endpoint`, `keys`, `updatedAt`, `amHour`, `pmHour`뿐이고, 보냄 표시(`lastSentAm`, `lastSentPm`)는 보내는 스크립트(GitHub 예약 실행, 관리자 권한)만 씁니다.
 > - 고치기와 지우기는 문서의 `uid`가 본인일 때만 됩니다(다른 계정의 구독을 가져올 수 없음). 같은 기기에서 계정을 바꾸면 전 계정이 로그아웃할 때 문서를 지우고, 남아 있으면 앱이 구독을 새로 받아 새 문서를 만듭니다. 읽기는 앱에서 모두 불가입니다.
 
-Firebase Console > Firestore Database > Rules 에 아래 내용을 붙여넣고 Publish 합니다.
+> - 2027-01 알림 시각 고르기: `amHour`(5~11)·`pmHour`(17~22)는 정수이거나 `null`(그 시간대는 받지 않음)이어야 합니다. 이 규칙이 게시되기 전에는 앱에서 알림을 켜도 "알림 연결을 마치지 못했어요"가 나옵니다(이 안내의 대표적인 원인이지만, 인터넷 끊김 등 다른 저장 실패에도 같은 안내가 나옵니다).
+> - 2026-12 기도제목·댓글: 새 문서의 ID는 영문·숫자·`_`·`-` 64자 이하여야 합니다(자동 생성 ID는 모두 해당).
+
+게시 방법 (둘 중 하나):
+
+- Firebase Console > Firestore Database > Rules 에 아래 내용을 붙여넣고 Publish 합니다.
+- 또는 이 저장소에서 `firebase deploy --only firestore:rules` (`firebase.json`이 `firestore.rules`를 가리킵니다. 아래 내용과 `firestore.rules`는 같습니다).
 
 ```js
 rules_version = '2';
@@ -68,11 +74,11 @@ service cloud.firestore {
     }
 
     // 아침·저녁 알림 구독 — 기기(브라우저)마다 문서 1개. 문서 ID = endpoint의 SHA-256(16진 소문자 64자)
-    // 익명 계정은 쓸 수 없다. lastSent는 보내는 스크립트(관리자 권한)만 쓴다.
+    // Google로 로그인한 계정만 쓸 수 있다. lastSentAm·lastSentPm은 보내는 스크립트(관리자 권한)만 쓴다.
     function validPushSub(subId) {
       let d = request.resource.data;
       return signedIn()
-        && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
         && d.uid == request.auth.uid
         && d.mode in ['solo', 'group']
         && (d.groupId == null || (d.groupId is string && d.groupId.size() > 0 && d.groupId.size() <= 40))
@@ -88,6 +94,9 @@ service cloud.firestore {
         && d['keys'].auth.size() > 0
         && d['keys'].auth.size() <= 100
         && d.updatedAt == request.time
+        // 알림 시각(한국 시각의 "시"). 없으면 기본값(아침 7시·저녁 21시), null이면 그 시간대는 받지 않음
+        && (!('amHour' in d) || d.amHour == null || (d.amHour is int && d.amHour >= 5 && d.amHour <= 11))
+        && (!('pmHour' in d) || d.pmHour == null || (d.pmHour is int && d.pmHour >= 17 && d.pmHour <= 22))
         // toHexString()은 대문자를 돌려준다 → lower()로 맞춰 문서 ID는 소문자 16진으로 고정
         && subId == hashing.sha256(d.endpoint).toHexString().lower();
     }
@@ -101,14 +110,14 @@ service cloud.firestore {
       allow get, list: if false;
 
       allow create: if validPushSub(subId)
-        && request.resource.data.keys().hasOnly(['uid', 'mode', 'groupId', 'endpoint', 'keys', 'updatedAt']);
+        && request.resource.data.keys().hasOnly(['uid', 'mode', 'groupId', 'endpoint', 'keys', 'updatedAt', 'amHour', 'pmHour']);
 
       // 본인 문서만 고칠 수 있다. 같은 기기에서 계정을 바꾼 경우: 전 계정이 로그아웃할 때 문서를 지우고,
       // 지우지 못해 남아 있으면 앱이 구독을 새로 받아 새 문서를 만든다(push.js).
-      // 앱 몫의 필드만 바꿀 수 있어서 스크립트가 쓴 lastSent는 그대로 남는다 (앱은 merge로 쓴다).
+      // 앱 몫의 필드만 바꿀 수 있어서 스크립트가 쓴 보냄 표시(lastSentAm·lastSentPm)는 그대로 남는다 (앱은 merge로 쓴다).
       allow update: if validPushSub(subId)
         && resource.data.uid == request.auth.uid
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'mode', 'groupId', 'endpoint', 'keys', 'updatedAt']);
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'mode', 'groupId', 'endpoint', 'keys', 'updatedAt', 'amHour', 'pmHour']);
 
       allow delete: if signedIn() && resource.data.uid == request.auth.uid;
     }

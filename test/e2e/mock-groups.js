@@ -29,7 +29,7 @@
 
   const G = {
     authReady: Promise.resolve(user),
-    async savePushSub(subId, data) { db.pushSubs = db.pushSubs || {}; db.pushSubs[subId] = { uid, ...clone(data) }; count('savePushSub', data); persist(); },
+    async savePushSub(subId, data) { db.pushSubs = db.pushSubs || {}; db.pushSubs[subId] = { uid, ...clone(data), amHour: Number.isInteger(data.amHour) ? data.amHour : null, pmHour: Number.isInteger(data.pmHour) ? data.pmHour : null }; count('savePushSub', data); persist(); },
     async deletePushSub(subId) { if (db.pushSubs) delete db.pushSubs[subId]; count('deletePushSub'); persist(); },
     getUserId: () => uid,
     getUserInfo: () => ({ uid, isAnonymous: false, googleEmail: 'tester@example.com', googleName: '테스터' }),

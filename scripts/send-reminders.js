@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // 아침·저녁 알림 보내기 — GitHub 예약 실행(.github/workflows/push-reminders.yml)에서 돈다.
-//   node scripts/send-reminders.js am|pm [--dry-run]
+//   node scripts/send-reminders.js [auto|am|pm] [--dry-run]
+//   auto(기본): 기기마다 정한 시각에 맞는 기기에만 보낸다 — 예약 실행이 쓴다.
+//   am|pm   : 지금이 그 시간대라고 보고, 그 시간대를 켜 둔 모든 기기에 보낸다 — 손으로 돌려 확인할 때.
 // 환경 변수: FIREBASE_SERVICE_ACCOUNT(서비스 계정 키 JSON), VAPID_PRIVATE_KEY,
 //           VAPID_PUBLIC_KEY(없으면 push-config.js에서 읽음), VAPID_SUBJECT(선택), SLOT·DRY_RUN(인자 대신 쓸 수 있음)
 // 공개 저장소라 실행 기록도 공개된다: 건수만 출력하고 uid·이름·기기 주소·오류 원문은 절대 출력하지 않는다.
@@ -96,29 +98,29 @@ function ttlSeconds(now) {
 // ── 핵심 ── (네트워크·환경 변수와 무관: 의존성은 모두 주입받는다)
 //   db       : Firestore (firebase-admin) — collection().limit().get(), doc(path).get()/update()/delete()만 쓴다
 //   sendPush : (subscription, payload문자열, {TTL, urgency}) → Promise. 실패하면 err.statusCode가 있는 오류
-//   now      : Date / slot: 'am'|'pm' / dryRun: 보내지도 쓰지도 않고 건수만 / log: 한 줄 출력 함수
+//   now      : Date / slot: 'auto'|'am'|'pm' / dryRun: 보내지도 쓰지도 않고 건수만 / log: 한 줄 출력 함수
 //   data     : loadData() 결과 / enforceWindow: 예약 실행이면 true (시간대 창 밖이면 아무것도 안 함)
 // 반환: { ok, counts } — ok가 false면 실패로 끝내야 한다(보낼 대상이 있었는데 전부 실패).
 // Firestore 읽기 오류는 그대로 던진다(호출한 쪽이 원문을 출력하지 않고 실패 처리).
-async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforceWindow, maxSubs }) {
-  if (slot !== 'am' && slot !== 'pm') throw new SafeError('시간대는 am 또는 pm이어야 합니다');
+async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforceWindow, maxSubs, clock: clockOpt }) {
+  if (slot !== 'am' && slot !== 'pm' && slot !== 'auto') throw new SafeError('시간대는 auto, am, pm 중 하나여야 합니다');
+  const auto = slot === 'auto';
   log = log || (() => {});
   data = data || loadData();
   const limit = maxSubs || MAX_SUBS;
   const today = ReminderLogic.kstToday(now);
-  const stamp = `${today}#${slot}`;
   const counts = {
     subs: 0, targets: 0, sent: 0,
-    skippedNothingDue: 0, skippedAlreadySent: 0, skippedInvalid: 0, skippedOverLimit: 0,
+    skippedNotNow: 0, skippedNothingDue: 0, skippedAlreadySent: 0, skippedInvalid: 0, skippedOverLimit: 0,
     skippedTooLate: 0, cleaned: 0, failed: 0, markFailed: 0,
   };
   const warnings = [];
   const startedAt = Date.now(); // 보내는 데 걸린 시간만큼 now를 앞으로 민다(자정 직전 판단용)
-  const clock = () => new Date(now.getTime() + (Date.now() - startedAt));
+  const clock = clockOpt || (() => new Date(now.getTime() + (Date.now() - startedAt))); // clockOpt: 테스트용
   const failedByStatus = {};
 
-  log(`[알림] ${today} ${slot === 'am' ? '아침' : '저녁'}(${slot})${dryRun ? ' · 연습 실행(보내지 않음)' : ''}`);
-  if (enforceWindow && !inSlotWindow(slot, now)) {
+  log(`[알림] ${today} ${auto ? '기기마다 정한 시각' : (slot === 'am' ? '아침' : '저녁') + `(${slot})`}${dryRun ? ' · 연습 실행(보내지 않음)' : ''}`);
+  if (!auto && enforceWindow && !inSlotWindow(slot, now)) {
     log('예약 실행이 너무 늦게 시작되어 이번 시간대는 건너뜁니다.');
     return { ok: true, stale: true, counts };
   }
@@ -138,7 +140,14 @@ async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforc
   const handle = async d => {
     const sub = d.data() || {};
     if (!isValidSub(sub)) { counts.skippedInvalid++; return; }
-    if (sub.lastSent === stamp) { counts.skippedAlreadySent++; return; } // 예비 실행·재실행: 문서를 더 읽지 않는다
+    // 이 기기에 지금 보낼 시간대. auto: 기기가 정한 시각 기준 / am·pm 지정: 그 시간대를 꺼 둔 기기만 뺀다
+    const s = auto ? ReminderLogic.dueSlot(sub, now) : (ReminderLogic.slotHour(sub, slot) === null ? null : slot);
+    if (!s) { counts.skippedNotNow++; return; }
+    // 보냄 표시는 시간대마다 따로 둔다(lastSentAm·lastSentPm = 보낸 날짜). 하나로 두면 아침에 보낸 뒤
+    // 손으로 저녁을 돌렸을 때 아침 표시가 지워져 아침 알림이 한 번 더 간다.
+    const sentField = s === 'am' ? 'lastSentAm' : 'lastSentPm';
+    const stamp = `${today}#${s}`;
+    if (sub[sentField] === today) { counts.skippedAlreadySent++; return; } // 뒤따르는 실행·재실행: 문서를 더 읽지 않는다
 
     // 모드는 프로필의 activeMode가 아니라 구독 문서의 값 (그 기기에서 열리는 본문과 같은 Day가 되도록)
     const profile = await read(`users/${sub.uid}`);
@@ -148,15 +157,17 @@ async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforc
       if (group) member = await read(`groups/${sub.groupId}/members/${sub.uid}`);
     }
     const msg = ReminderLogic.buildReminder({
-      slot, todayISO: today, sub, profile, group, member,
+      slot: s, todayISO: today, sub, profile, group, member,
       schedules: data.schedules, memorizeData: data.memorizeData,
     });
     if (!msg) { counts.skippedNothingDue++; return; }
 
     counts.targets++;
     if (dryRun) return;
-    const ttl = ttlSeconds(clock());
-    if (ttl < 60) { counts.skippedTooLate++; return; }
+    // 보내기 직전에 다시 본다: 자정이 코앞이거나, 읽는 사이 날짜가 넘어갔으면(어제 문구가 오늘 도착) 보내지 않는다
+    const sendAt = clock();
+    const ttl = ttlSeconds(sendAt);
+    if (ttl < 60 || ReminderLogic.kstToday(sendAt) !== today) { counts.skippedTooLate++; return; }
 
     const ref = db.doc(`pushSubs/${d.id}`);
     const payload = JSON.stringify({
@@ -181,7 +192,7 @@ async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforc
     }
     counts.sent++;
     // update는 문서가 그사이 지워졌으면(알림 끔) 실패한다 — 지워진 문서를 되살리지 않는다
-    try { await ref.update({ lastSent: stamp }); } catch (err) {
+    try { await ref.update({ [sentField]: today }); } catch (err) {
       const code = err && err.code;
       if (code !== 5 && code !== 'not-found') counts.markFailed++; // 5 = 문서 없음: 그사이 알림을 끈 것이라 정상
     }
@@ -199,6 +210,7 @@ async function runReminders({ db, sendPush, now, slot, dryRun, log, data, enforc
   if (fatal) throw fatal;
 
   log(`구독 ${counts.subs} · 대상 ${counts.targets} · 보냄 ${counts.sent}`
+    + ` · 건너뜀(지금 시각 아님·꺼 둠) ${counts.skippedNotNow}`
     + ` · 건너뜀(남은 일 없음) ${counts.skippedNothingDue}`
     + ` · 건너뜀(이미 보냄) ${counts.skippedAlreadySent}`
     + ` · 건너뜀(잘못된 구독) ${counts.skippedInvalid}`
@@ -227,11 +239,12 @@ function parseArgs(argv, env) {
   let dryRun = /^(1|true|yes)$/i.test((env.DRY_RUN || '').trim());
   for (const a of argv) {
     if (a === '--dry-run') dryRun = true;
-    else if (a === 'am' || a === 'pm') slot = a;
+    else if (a === 'am' || a === 'pm' || a === 'auto') slot = a;
     else if (a.startsWith('--slot=')) slot = a.slice(7).toLowerCase();
-    else throw new SafeError('사용법: node scripts/send-reminders.js am|pm [--dry-run]');
+    else throw new SafeError('사용법: node scripts/send-reminders.js [auto|am|pm] [--dry-run]');
   }
-  if (slot !== 'am' && slot !== 'pm') throw new SafeError('시간대(am 또는 pm)를 지정해야 합니다');
+  if (!slot) slot = 'auto';
+  if (slot !== 'am' && slot !== 'pm' && slot !== 'auto') throw new SafeError('시간대는 auto, am, pm 중 하나여야 합니다');
   return { slot, dryRun };
 }
 
