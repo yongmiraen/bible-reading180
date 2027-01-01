@@ -16,3 +16,4 @@
 - 시나리오 추가: `scenarios-memorize.js`가 있으면 조 모드 단계 뒤에 실행된다.
 - PC 시나리오는 설치된 Chrome(`channel: chrome`)·Edge(`channel: msedge`)를 쓴다.
 - `perf.js`는 Firebase SDK를 실제 주소에서 받아 실행하지만 로그인된 사용자는 `mock-groups.js`로 흉내 낸다. 인증 복원·Firestore 연결 시간과 실제 푸시 수신은 실기기에서 확인해야 한다.
+- 배포된 사이트를 대상으로 돌리기: `E2E_BASE=https://yongmiraen.github.io/bible-reading180/ node test/e2e/run.js` (`midnight.js`, `solo-sync.js`도 같다). 파일은 배포된 것을 받고, Firebase와 `groups.js`를 모의로 바꿔 끼우고 문의 보내기(Formspree)도 막으므로, 실제 데이터를 읽거나 쓰지 않고 실제 문의도 나가지 않는다.

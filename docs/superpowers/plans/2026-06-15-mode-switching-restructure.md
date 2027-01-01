@@ -1,5 +1,12 @@
 # 혼자/조 전환 + 재방문 바로 진입 구조 개편 — Implementation Plan
 
+> **지금 코드와 다른 점 (2027-01-01 대조)** — 이 문서는 작성 당시의 기록이다. 아래는 그 뒤에 바뀐 것.
+>
+> - **`saveProfile`은 `merge:true`가 아니다.** `mergeFields`로 보낸 최상위 필드를 통째로 교체한다(merge로 쓰면 지운 키가 되살아난다).
+> - `groupRef`는 값이 있을 때만 쓰고(`null`로 덮지 않는다), `solo`도 해당 키가 있을 때만 저장한다.
+> - 프로필은 한 번만 읽지 않는다: 늦게 온 프로필도 반영하고, 혼자·조 두 모드 모두 구독을 유지한다. 콜백은 `(data, meta)`.
+> - 본문의 `app.js:줄번호`와 테스트 개수는 모두 옛 것이다.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 혼자/조 통독 진도를 완전 분리하고, 구글 로그인 사용자가 어느 기기에서든 마지막으로 보던 화면으로 바로 진입하게 하며, 중복 조원을 best-effort로 정리한다.

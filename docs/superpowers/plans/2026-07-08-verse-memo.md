@@ -1,5 +1,10 @@
 # 절 단위 메모 기능 Implementation Plan
 
+> **지금 코드와 다른 점 (2027-01-01 대조)** — 이 문서는 작성 당시의 기록이다. 아래는 그 뒤에 바뀐 것.
+>
+> - "실행해 볼 수 없어 `node --check`만"은 옛 이야기다. 지금은 e2e 테스트가 있다(`test/e2e/run.js`).
+> - 저장은 `pushMapKeys`(바뀐 절만), 대상은 `_targetRefs[0]`. 메모 창에는 저장 전 확인, Esc, 포커스 가두기가 더해졌다.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 성경 절에 개인 메모를 붙이고(절 단위, 나만 보기), 하이라이트처럼 클라우드로 동기화되어 혼자/조 모드에서 유지되게 한다.
